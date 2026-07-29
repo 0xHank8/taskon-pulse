@@ -1,0 +1,1 @@
+DROP INDEX `historical_campaigns_source_url_unique`;
