@@ -1,0 +1,8 @@
+FIREBASE_API_KEY="replace-with-firebase-web-api-key"
+FIREBASE_PROJECT_ID="replace-with-firebase-project-id"
+ADMIN_EMAIL="admin@example.com"
+ADMIN_FIREBASE_UID="replace-with-firebase-user-uid"
+SESSION_ENCRYPTION_KEY="replace-with-32-byte-base64url-or-64-char-hex-key"
+SESSION_ENCRYPTION_KEY_PREVIOUS=""
+SITE_ORIGIN="https://your-private-backend.example.com"
+SITE_BYPASS_TOKEN="replace-with-private-backend-token"
