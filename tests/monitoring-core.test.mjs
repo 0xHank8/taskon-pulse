@@ -14,9 +14,21 @@ const policy = {
 
 test("target policy calculates X and TG/DC operating goals", () => {
   assert.deepEqual(goalsForTask(5000, "x", policy), { hardGoal: 5000, operationalGoal: 6500 });
+  assert.deepEqual(goalsForTask(8000, "x", policy), { hardGoal: 8000, operationalGoal: 10400 });
   assert.deepEqual(goalsForTask(10000, "telegram", policy), { hardGoal: 10000, operationalGoal: 12000 });
   assert.deepEqual(goalsForTask(10000, "discord", policy), { hardGoal: 10000, operationalGoal: 12000 });
   assert.equal(taskonTargetRate([{ platform: "telegram", required: true }, { platform: "x", required: true }], policy), 1.3);
+});
+
+test("delivery summary excludes required tasks whose target is not configured", () => {
+  const result = summarizeDelivery([
+    { id: "taskon", platform: "taskon", current_value: 1200 },
+    { id: "configured", platform: "x", required: 1, goal_configured_at: "2026-08-18T00:00:00.000Z", effectiveBaseline: 1000, current_value: 1800, hard_goal: 1000, operational_goal: 1300, forecast: { status: "red" } },
+    { id: "pending", platform: "x", required: 1, goal_configured_at: null, effectiveBaseline: 2000, current_value: 2600, hard_goal: 0, operational_goal: 0, forecast: null },
+  ]);
+  assert.equal(result.taskCount, 1);
+  assert.equal(result.unconfiguredCount, 1);
+  assert.equal(result.primaryTask.taskId, "configured");
 });
 
 test("automatic screenshot scope only includes social platforms", () => {

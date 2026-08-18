@@ -2,20 +2,33 @@
 
 Taskon Pulse is a single-operator campaign delivery monitor for Taskon quests. It keeps Taskon participation and actual social growth separate, then uses both signals to estimate delivery risk.
 
+Current version: **0.1.2**. See [CHANGELOG.md](CHANGELOG.md) for release details.
+
 > 中文项目说明。This repository is not affiliated with or endorsed by TaskOn, X, Telegram, Discord, Cloudflare, Firebase, or OpenAI.
 
 ## Features
 
 - Parse a Taskon quest and synchronize task changes on every refresh.
+- Set an independent hard target for every social task when creating a monitor, then edit it while the campaign is active or paused.
+- Keep newly synchronized social tasks collecting data while excluding them from forecasts and delivery risk until their target is configured.
 - Track Taskon qualified participants as a traffic signal.
 - Track X, Telegram, and Discord net growth against an auditable baseline.
 - Support automatic, estimated, and manually corrected baselines with version history.
 - Show hard targets, operating targets, gaps, remaining time, forecast ranges, and risk.
+- Compare every active social task on the main chart and focus one task for its forecast range and target lines.
+- Display complete Taskon campaign titles without removing generic prefixes or text after hyphens.
 - Store hourly snapshots, alerts, interventions, and model versions in D1.
 - Store social baseline/final evidence and offline archives in R2.
 - Run a controllable screenshot queue with retries, leases, concurrency, and quota protection.
 - Export Excel workbooks, evidence images, manifests, and SHA-256 checksums.
 - Provide an optional Firebase-protected, single-user Cloudflare Gateway.
+
+## Release notes
+
+- **0.1.2:** fixed campaign title truncation for names containing multiple hyphens or numeric suffixes.
+- **0.1.1:** added per-task target configuration and editing, unconfigured-task handling, and multi-series delivery charts.
+
+Full details and compatibility notes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Data model
 

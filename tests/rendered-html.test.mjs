@@ -59,6 +59,33 @@ function evidenceEnvironment() {
   };
 }
 
+function targetEnvironment({ archived = false, platform = "x", removed = false } = {}) {
+  const monitor = {
+    id: "monitor-1", status: "active", archived_at: archived ? "2026-08-18T00:00:00.000Z" : null,
+    deletion_status: null,
+  };
+  const task = {
+    id: "task-1", monitor_id: "monitor-1", external_id: "external-1", platform,
+    removed_at: removed ? "2026-08-18T00:00:00.000Z" : null, goal_configured_at: null,
+    hard_goal: 0, operational_goal: 0,
+  };
+  return {
+    DB: {
+      prepare(sql) {
+        const statement = {
+          bind() { return statement; },
+          async all() {
+            if (sql.includes("FROM monitors WHERE id")) return { results: [monitor] };
+            if (sql.includes("FROM monitor_tasks WHERE id")) return { results: [task] };
+            return { results: [] };
+          },
+        };
+        return statement;
+      },
+    },
+  };
+}
+
 test("server-renders Taskon Pulse loading shell and metadata", async () => {
   const response = await render();
   assert.equal(response.status, 200);
@@ -94,6 +121,26 @@ test("evidence link renders timestamped detail page and preserves raw image acce
   assert.equal(await raw.text(), "png");
 });
 
+test("task target endpoint rejects invalid values and read-only targets", async () => {
+  const worker = await evidenceWorker();
+  const context = { waitUntil() {}, passThroughOnException() {} };
+  const invalid = await worker.fetch(new Request("http://localhost/api/monitors/monitor-1/tasks/task-1/target", {
+    method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ hardGoal: 0 }),
+  }), targetEnvironment(), context);
+  assert.equal(invalid.status, 400);
+  assert.match((await invalid.json()).error, /正整数目标/);
+
+  const archived = await worker.fetch(new Request("http://localhost/api/monitors/monitor-1/tasks/task-1/target", {
+    method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ hardGoal: 5000 }),
+  }), targetEnvironment({ archived: true }), context);
+  assert.equal(archived.status, 409);
+
+  const taskon = await worker.fetch(new Request("http://localhost/api/monitors/monitor-1/tasks/task-1/target", {
+    method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ hardGoal: 5000 }),
+  }), targetEnvironment({ platform: "taskon" }), context);
+  assert.equal(taskon.status, 409);
+});
+
 test("dashboard source exposes commercial monitoring and evidence surfaces", async () => {
   const [page, worker, schema, core, vite] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
@@ -118,6 +165,12 @@ test("dashboard source exposes commercial monitoring and evidence surfaces", asy
   assert.match(page, /生成全量存档/);
   assert.match(page, /永久删除/);
   assert.match(page, /已移除任务/);
+  assert.match(page, /批量默认目标/);
+  assert.match(page, /设置任务目标/);
+  assert.match(page, /timeline-task-switcher/);
+  assert.match(page, /visibleTaskIds/);
+  assert.match(page, /campaignDisplayName/);
+  assert.doesNotMatch(page, /Social Boost:\.\*-/);
   assert.doesNotMatch(page, /现在真正发生的学习/);
   assert.doesNotMatch(page, /为什么当前不训练复杂模型/);
   assert.match(worker, /\/api\/monitors\/preview/);
@@ -145,6 +198,11 @@ test("dashboard source exposes commercial monitoring and evidence surfaces", asy
   assert.match(worker, /task_identity_changed/);
   assert.match(worker, /AND removed_at IS NULL/);
   assert.match(worker, /task_changes/);
+  assert.match(worker, /target_updated/);
+  assert.match(worker, /requestedTaskGoals/);
+  assert.match(worker, /timelineSeries/);
+  assert.match(worker, /goal_configured_at/);
+  assert.match(worker, /code IN \('forecast_risk','delivery_mismatch','baseline_gap'\)/);
   assert.match(worker, /completed_at/);
   assert.doesNotMatch(worker, /createEvidenceRows\(env,\s*monitor\.id,\s*"(?:daily|risk|anomaly|parse_failure)"/);
   assert.match(worker, /createEvidenceRows\(env, monitor\.id, "final"/);
@@ -173,6 +231,7 @@ test("dashboard source exposes commercial monitoring and evidence surfaces", asy
   assert.match(schema, /trackingStartAt/);
   assert.match(schema, /removedAt/);
   assert.match(schema, /taskChanges/);
+  assert.match(schema, /goalConfiguredAt/);
   assert.match(schema, /deletionJobs/);
   assert.match(schema, /export const archives/);
   assert.match(vite, /\\*\/5 \* \* \* \*/);

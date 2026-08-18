@@ -57,6 +57,13 @@
       "when": 1784716052116,
       "tag": "0007_noisy_clint_barton",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1787025082880,
+      "tag": "0008_perpetual_triathlon",
+      "breakpoints": true
     }
   ]
 }

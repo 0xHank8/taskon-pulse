@@ -1,6 +1,6 @@
 {
   "name": "taskon-pulse",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "private": true,
   "engines": {
     "node": ">=22.13.0"

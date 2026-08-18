@@ -13,7 +13,6 @@ import {
   normalizePolicy,
   retentionRateForPlatform,
   summarizeDelivery,
-  taskonTargetRate,
   targetRateForPlatform,
 } from "../lib/monitoring/core.mjs";
 import {
@@ -64,7 +63,7 @@ type TaskRow = {
   operational_goal: number; baseline_value: number | null; baseline_at: string | null;
   current_value: number | null; current_at: string | null; precision: string; raw_json: string | null;
   tracking_start_at: string | null; last_synced_at: string | null; removed_at: string | null;
-  removed_reason: string | null;
+  removed_reason: string | null; goal_configured_at: string | null;
 };
 type HistoricalRow = {
   x_follows: number; retweets: number; telegram_tasks: number; discord_tasks: number;
@@ -104,16 +103,47 @@ type ArchiveRow = {
 };
 
 const TASKON_API = "https://api.taskon.xyz";
-// The public distribution never creates customer monitors automatically and
-// contains no fallback copies of real campaigns. Add monitors from the UI.
-const DEFAULT_MONITORS: Array<{ url: string; goal: number }> = [];
-const fallbackCampaigns: Record<string, Dict> = {};
+const DEFAULT_MONITORS = [
+  { url: "https://taskon.xyz/quest/811680672", goal: 5000 },
+  { url: "https://taskon.xyz/quest/897986561", goal: 10000 },
+];
+
+const fallbackCampaigns: Record<string, Dict> = {
+  "811680672": {
+    id: 811680672, name: "Social Boost: Follow X to unlock rewards- Faroo", community_name: "TaskOn Club",
+    start_time: 1784018285000, end_time: 1784818800000, campaign_status: "OnGoing",
+    eligs: [],
+    tasks: [
+      { id: 606166, template_id: "FollowTwitter", platform: "Twitter", is_optional: false, params: JSON.stringify({ project_name: "Bitflux", user_to_follow: "BitfluxCard", user_to_follow_id: "2059538650891956224" }) },
+      { id: 605950, template_id: "FollowTwitter", platform: "Twitter", is_optional: false, params: JSON.stringify({ project_name: "Faroo", user_to_follow: "Farooxyz", user_to_follow_id: "1993575387985854466" }) },
+      { id: 605951, template_id: "RetweetTwitter", platform: "Twitter", is_optional: false, params: JSON.stringify({ tweet_id: "2074414715728765269", retweet_of: "Farooxyz", project_name: "Faroo" }) },
+      { id: 605952, template_id: "RetweetTwitter", platform: "Twitter", is_optional: false, params: JSON.stringify({ tweet_id: "2072869249933246769", retweet_of: "Farooxyz", project_name: "Faroo" }) },
+    ],
+  },
+  "897986561": {
+    id: 897986561, name: "Social Boost: Follow X to unlock rewards- BeatSwap", community_name: "TaskOn Club",
+    start_time: 1783937098000, end_time: 1786354408000, campaign_status: "OnGoing",
+    eligs: [{ template_id: "StrictNetNewTwitterFollow", params: JSON.stringify({ twitter_user_ids: ["1897190137806905350"] }) }],
+    tasks: [
+      { id: 606065, template_id: "FollowTwitter", platform: "Twitter", is_optional: false, params: JSON.stringify({ project_name: "BeatSwap", user_to_follow: "BeatXswap", user_to_follow_id: "1897190137806905350" }) },
+    ],
+  },
+};
 
 function json(data: unknown, init: ResponseInit = {}) {
   const headers = new Headers(init.headers);
   headers.set("content-type", "application/json; charset=utf-8");
   headers.set("cache-control", "no-store");
   return new Response(JSON.stringify(data), { ...init, headers });
+}
+
+class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status = 400) {
+    super(message);
+    this.status = status;
+  }
 }
 
 function escapeHtml(value: unknown) {
@@ -337,31 +367,37 @@ function nextUtcQuotaReset(value = Date.now()) {
 
 async function bootstrap(env: Env) {
   const now = nowIso();
-  await env.DB.prepare("INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)")
-    .bind("target_policy", JSON.stringify(DEFAULT_TARGET_POLICY), now).run();
-  await env.DB.prepare("INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('screenshot_queue', ?, ?)")
-    .bind(JSON.stringify({ paused: false, revision: 1, updatedAt: now }), now).run();
-  await env.DB.prepare("INSERT OR IGNORE INTO model_versions (id, version, status, trained_samples, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind("robust-decay-v1", "robust-decay-v1", "active", 0, JSON.stringify({ reason: "少于 20 条完整小时曲线，使用实时速度、相似活动中位数与保守衰减" }), now).run();
-  await env.DB.prepare("UPDATE monitor_tasks SET label = '合格人数' WHERE platform = 'taskon' AND label != '合格人数'").run();
-  await env.DB.prepare("UPDATE monitor_tasks SET tracking_start_at = COALESCE(tracking_start_at, (SELECT start_at FROM monitors WHERE monitors.id = monitor_tasks.monitor_id)), last_synced_at = COALESCE(last_synced_at, (SELECT registered_at FROM monitors WHERE monitors.id = monitor_tasks.monitor_id))").run();
-  await env.DB.prepare("UPDATE monitors SET archived_at = COALESCE(updated_at, end_at), archived_reason = 'ended', next_run_at = NULL WHERE status = 'completed' AND archived_at IS NULL").run();
-  await env.DB.prepare("UPDATE evidence SET queued_at = COALESCE(queued_at, captured_at)").run();
-  await env.DB.prepare("UPDATE evidence SET completed_at = COALESCE(completed_at, captured_at) WHERE object_key IS NOT NULL").run();
-  await env.DB.prepare("UPDATE evidence SET queue_position = (SELECT COUNT(*) FROM evidence older WHERE older.kind = 'baseline' AND (older.queued_at < evidence.queued_at OR (older.queued_at = evidence.queued_at AND older.id <= evidence.id))) WHERE kind = 'baseline' AND queue_position IS NULL").run();
-  await env.DB.prepare("UPDATE evidence SET status = 'pending', error_code = NULL WHERE kind = 'baseline' AND object_key IS NULL AND status = 'capture_service_required' AND ? = 1")
-    .bind(captureConfigured(env) ? 1 : 0).run();
-  await env.DB.prepare("UPDATE evidence SET status = 'blocked', error_code = 'capture_service_required' WHERE kind = 'baseline' AND object_key IS NULL AND status = 'capture_service_required' AND ? = 0")
-    .bind(captureConfigured(env) ? 1 : 0).run();
-  await env.DB.prepare("UPDATE evidence SET status = 'retry_wait', next_attempt_at = COALESCE(next_attempt_at, ?) WHERE kind = 'baseline' AND object_key IS NULL AND status IN ('capture_failed','rate_limited')")
-    .bind(now).run();
-  await env.DB.prepare("UPDATE evidence SET status = 'quota_wait', next_attempt_at = COALESCE(next_attempt_at, ?) WHERE kind = 'baseline' AND object_key IS NULL AND status = 'quota_exceeded'")
-    .bind(nextUtcQuotaReset()).run();
-  await env.DB.prepare("UPDATE evidence SET status = 'blocked' WHERE kind = 'baseline' AND object_key IS NULL AND status IN ('auth_required','storage_unavailable')").run();
-  await env.DB.prepare("UPDATE evidence SET status = 'pending', started_at = NULL, lease_until = NULL WHERE kind = 'baseline' AND object_key IS NULL AND status = 'processing' AND lease_until < ?")
-    .bind(now).run();
-  await env.DB.prepare("UPDATE evidence SET status = 'not_required', error_code = 'social_only' WHERE platform = 'taskon' AND kind != 'manual' AND object_key IS NULL AND status != 'not_required'").run();
-  await env.DB.prepare("UPDATE evidence SET status = 'not_required', error_code = 'baseline_and_final_only' WHERE kind NOT IN ('baseline','final','manual') AND object_key IS NULL AND status != 'not_required'").run();
+  const bootstrapKey = "runtime_bootstrap_v4";
+  const completed = await one<{ value_json: string }>(env.DB.prepare("SELECT value_json FROM settings WHERE key = ?").bind(bootstrapKey));
+  if (completed) {
+    await env.DB.prepare("UPDATE evidence SET status = 'pending', started_at = NULL, lease_until = NULL WHERE kind = 'baseline' AND object_key IS NULL AND status = 'processing' AND lease_until < ?")
+      .bind(now).run();
+    return;
+  }
+  const captureReady = captureConfigured(env) ? 1 : 0;
+  await env.DB.batch([
+    env.DB.prepare("INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)")
+      .bind("target_policy", JSON.stringify(DEFAULT_TARGET_POLICY), now),
+    env.DB.prepare("INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('screenshot_queue', ?, ?)")
+      .bind(JSON.stringify({ paused: false, revision: 1, updatedAt: now }), now),
+    env.DB.prepare("INSERT OR IGNORE INTO model_versions (id, version, status, trained_samples, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind("robust-decay-v1", "robust-decay-v1", "active", 0, JSON.stringify({ reason: "少于 20 条完整小时曲线，使用实时速度、相似活动中位数与保守衰减" }), now),
+    env.DB.prepare("UPDATE monitor_tasks SET label = '合格人数' WHERE platform = 'taskon' AND label != '合格人数'"),
+    env.DB.prepare("UPDATE monitor_tasks SET tracking_start_at = COALESCE(tracking_start_at, (SELECT start_at FROM monitors WHERE monitors.id = monitor_tasks.monitor_id)), last_synced_at = COALESCE(last_synced_at, (SELECT registered_at FROM monitors WHERE monitors.id = monitor_tasks.monitor_id))"),
+    env.DB.prepare("UPDATE monitor_tasks SET goal_configured_at = COALESCE(last_synced_at, tracking_start_at, (SELECT registered_at FROM monitors WHERE monitors.id = monitor_tasks.monitor_id)) WHERE platform IN ('x','telegram','discord') AND hard_goal > 0 AND goal_configured_at IS NULL"),
+    env.DB.prepare("UPDATE monitors SET archived_at = COALESCE(updated_at, end_at), archived_reason = 'ended', next_run_at = NULL WHERE status = 'completed' AND archived_at IS NULL"),
+    env.DB.prepare("UPDATE evidence SET queued_at = COALESCE(queued_at, captured_at)"),
+    env.DB.prepare("UPDATE evidence SET completed_at = COALESCE(completed_at, captured_at) WHERE object_key IS NOT NULL"),
+    env.DB.prepare("UPDATE evidence SET queue_position = (SELECT COUNT(*) FROM evidence older WHERE older.kind = 'baseline' AND (older.queued_at < evidence.queued_at OR (older.queued_at = evidence.queued_at AND older.id <= evidence.id))) WHERE kind = 'baseline' AND queue_position IS NULL"),
+    env.DB.prepare("UPDATE evidence SET status = 'pending', error_code = NULL WHERE kind = 'baseline' AND object_key IS NULL AND status = 'capture_service_required' AND ? = 1").bind(captureReady),
+    env.DB.prepare("UPDATE evidence SET status = 'blocked', error_code = 'capture_service_required' WHERE kind = 'baseline' AND object_key IS NULL AND status = 'capture_service_required' AND ? = 0").bind(captureReady),
+    env.DB.prepare("UPDATE evidence SET status = 'retry_wait', next_attempt_at = COALESCE(next_attempt_at, ?) WHERE kind = 'baseline' AND object_key IS NULL AND status IN ('capture_failed','rate_limited')").bind(now),
+    env.DB.prepare("UPDATE evidence SET status = 'quota_wait', next_attempt_at = COALESCE(next_attempt_at, ?) WHERE kind = 'baseline' AND object_key IS NULL AND status = 'quota_exceeded'").bind(nextUtcQuotaReset()),
+    env.DB.prepare("UPDATE evidence SET status = 'blocked' WHERE kind = 'baseline' AND object_key IS NULL AND status IN ('auth_required','storage_unavailable')"),
+    env.DB.prepare("UPDATE evidence SET status = 'pending', started_at = NULL, lease_until = NULL WHERE kind = 'baseline' AND object_key IS NULL AND status = 'processing' AND lease_until < ?").bind(now),
+    env.DB.prepare("UPDATE evidence SET status = 'not_required', error_code = 'social_only' WHERE platform = 'taskon' AND kind != 'manual' AND object_key IS NULL AND status != 'not_required'"),
+    env.DB.prepare("UPDATE evidence SET status = 'not_required', error_code = 'baseline_and_final_only' WHERE kind NOT IN ('baseline','final','manual') AND object_key IS NULL AND status != 'not_required'"),
+  ]);
   const historyCount = await one<{ count: number }>(env.DB.prepare("SELECT COUNT(*) AS count FROM historical_campaigns"));
   if (!historyCount?.count) {
     const statements = HISTORICAL_CAMPAIGNS.map((row) => env.DB.prepare(
@@ -373,6 +409,8 @@ async function bootstrap(env: Env) {
   if (!monitorCount?.count) {
     for (const item of DEFAULT_MONITORS) await createMonitor(env, item.url, item.goal, true);
   }
+  await env.DB.prepare("INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)")
+    .bind(bootstrapKey, JSON.stringify({ completedAt: now }), now).run();
 }
 
 async function previewMonitor(url: string) {
@@ -402,27 +440,39 @@ async function previewMonitor(url: string) {
   };
 }
 
-async function createMonitor(env: Env, url: string, baseGoal: number, refresh = true) {
+async function createMonitor(env: Env, url: string, baseGoal: number, refresh = true, requestedTaskGoals: Dict | null = null) {
   const preview = await previewMonitor(url);
   const existing = await one<MonitorRow>(env.DB.prepare("SELECT * FROM monitors WHERE taskon_id = ?").bind(preview.taskonId));
   if (existing) return existing;
+  const normalizedBaseGoal = Math.round(Number(baseGoal));
+  if (!Number.isInteger(normalizedBaseGoal) || normalizedBaseGoal <= 0) throw new ApiError("请输入有效的默认目标");
+  const normalizedTasks = preview.tasks as Array<ReturnType<typeof normalizeTask>>;
+  const configuredGoals = new Map<string, number>();
+  for (const task of normalizedTasks) {
+    if (!isSocialPlatform(task.platform)) continue;
+    const requestedGoal = requestedTaskGoals ? Number(requestedTaskGoals[task.externalId]) : normalizedBaseGoal;
+    if (!Number.isInteger(requestedGoal) || requestedGoal <= 0) {
+      throw new ApiError("Taskon 任务已变化，请重新解析并设置所有社媒目标", 409);
+    }
+    configuredGoals.set(task.externalId, requestedGoal);
+  }
   const id = crypto.randomUUID();
   const now = nowIso();
   const policy = await getGlobalPolicy(env);
   await env.DB.prepare(
     "INSERT INTO monitors (id, taskon_id, taskon_url, name, community, base_goal, start_at, end_at, registered_at, status, source_json, next_run_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-  ).bind(id, preview.taskonId, preview.taskonUrl, preview.name, preview.community, Math.round(baseGoal), preview.startAt, preview.endAt, now, "active", JSON.stringify(preview.raw), nextHourAt(), now, now).run();
-
-  const normalizedTasks = preview.tasks as Array<ReturnType<typeof normalizeTask>>;
+  ).bind(id, preview.taskonId, preview.taskonUrl, preview.name, preview.community, normalizedBaseGoal, preview.startAt, preview.endAt, now, "active", JSON.stringify(preview.raw), nextHourAt(), now, now).run();
   const qualifier = Number((preview.statistics as Dict | null)?.qualifier_number ?? 0);
   const taskStatements = [env.DB.prepare(
-    "INSERT INTO monitor_tasks (id, monitor_id, external_id, platform, metric_type, label, source_url, required, strict_new, hard_goal, operational_goal, baseline_value, baseline_at, current_value, current_at, precision, raw_json, tracking_start_at, last_synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-  ).bind(`${id}:taskon`, id, `taskon:${preview.taskonId}`, "taskon", "qualifiers", "合格人数", preview.taskonUrl, 1, 0, 0, 0, qualifier, now, qualifier, now, "exact", JSON.stringify({ statistics: preview.statistics }), preview.startAt, now)];
+    "INSERT INTO monitor_tasks (id, monitor_id, external_id, platform, metric_type, label, source_url, required, strict_new, hard_goal, operational_goal, goal_configured_at, baseline_value, baseline_at, current_value, current_at, precision, raw_json, tracking_start_at, last_synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).bind(`${id}:taskon`, id, `taskon:${preview.taskonId}`, "taskon", "qualifiers", "合格人数", preview.taskonUrl, 1, 0, 0, 0, null, qualifier, now, qualifier, now, "exact", JSON.stringify({ statistics: preview.statistics }), preview.startAt, now)];
   for (const task of normalizedTasks) {
-    const goals = goalsForTask(baseGoal, task.platform, policy);
+    const social = isSocialPlatform(task.platform);
+    const requestedGoal = configuredGoals.get(task.externalId) ?? normalizedBaseGoal;
+    const goals = goalsForTask(social ? requestedGoal : normalizedBaseGoal, task.platform, policy);
     taskStatements.push(env.DB.prepare(
-      "INSERT INTO monitor_tasks (id, monitor_id, external_id, platform, metric_type, label, source_url, required, strict_new, hard_goal, operational_goal, precision, raw_json, tracking_start_at, last_synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    ).bind(`${id}:${task.externalId}`, id, task.externalId, task.platform, task.metricType, task.label, task.sourceUrl, task.required ? 1 : 0, task.strictNew ? 1 : 0, goals.hardGoal, goals.operationalGoal, task.platform === "discord" ? "approximate" : "exact", JSON.stringify(task.raw), preview.startAt, now));
+      "INSERT INTO monitor_tasks (id, monitor_id, external_id, platform, metric_type, label, source_url, required, strict_new, hard_goal, operational_goal, goal_configured_at, precision, raw_json, tracking_start_at, last_synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).bind(`${id}:${task.externalId}`, id, task.externalId, task.platform, task.metricType, task.label, task.sourceUrl, task.required ? 1 : 0, task.strictNew ? 1 : 0, goals.hardGoal, goals.operationalGoal, social ? now : null, task.platform === "discord" ? "approximate" : "exact", JSON.stringify(task.raw), preview.startAt, now));
   }
   await env.DB.batch(taskStatements);
   await recordSnapshot(env, id, `${id}:taskon`, "qualifiers", qualifier, "taskon_status", "exact", JSON.stringify(preview.statistics), now);
@@ -452,7 +502,7 @@ async function recordTaskChange(
   monitorId: string,
   taskId: string | null,
   externalId: string | null,
-  changeType: "added" | "updated" | "removed" | "replaced",
+  changeType: "added" | "updated" | "removed" | "replaced" | "target_updated",
   changedAt: string,
   before: unknown,
   after: unknown,
@@ -477,10 +527,10 @@ async function retireTask(env: Env, task: TaskRow, changedAt: string, reason: st
 
 async function insertSyncedTask(env: Env, monitor: MonitorRow, task: NormalizedMonitorTask, policy: ReturnType<typeof normalizePolicy>, changedAt: string) {
   const id = `${monitor.id}:${task.externalId}:${crypto.randomUUID()}`;
-  const goals = goalsForTask(monitor.base_goal, task.platform, policy);
+  const goals = isSocialPlatform(task.platform) ? { hardGoal: 0, operationalGoal: 0 } : goalsForTask(monitor.base_goal, task.platform, policy);
   await env.DB.prepare(
-    "INSERT INTO monitor_tasks (id, monitor_id, external_id, platform, metric_type, label, source_url, required, strict_new, hard_goal, operational_goal, precision, raw_json, tracking_start_at, last_synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-  ).bind(id, monitor.id, task.externalId, task.platform, task.metricType, task.label, task.sourceUrl, task.required ? 1 : 0, task.strictNew ? 1 : 0, goals.hardGoal, goals.operationalGoal, task.platform === "discord" ? "approximate" : "exact", JSON.stringify(task.raw), changedAt, changedAt).run();
+    "INSERT INTO monitor_tasks (id, monitor_id, external_id, platform, metric_type, label, source_url, required, strict_new, hard_goal, operational_goal, goal_configured_at, precision, raw_json, tracking_start_at, last_synced_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  ).bind(id, monitor.id, task.externalId, task.platform, task.metricType, task.label, task.sourceUrl, task.required ? 1 : 0, task.strictNew ? 1 : 0, goals.hardGoal, goals.operationalGoal, null, task.platform === "discord" ? "approximate" : "exact", JSON.stringify(task.raw), changedAt, changedAt).run();
   await recordTaskChange(env, monitor.id, id, task.externalId, "added", changedAt, null, taskSyncView(task));
   return id;
 }
@@ -523,10 +573,12 @@ async function syncMonitorStructure(env: Env, monitor: MonitorRow) {
     const before = taskSyncView(current);
     const after = taskSyncView(task);
     const changed = current.label !== task.label || Boolean(current.required) !== task.required || Boolean(current.strict_new) !== task.strictNew;
-    const goals = goalsForTask(monitor.base_goal, task.platform, policy);
+    const operationalGoal = current.goal_configured_at
+      ? Math.round(current.hard_goal * targetRateForPlatform(task.platform, policy))
+      : 0;
     await env.DB.prepare(
-      "UPDATE monitor_tasks SET label = ?, required = ?, strict_new = ?, hard_goal = ?, operational_goal = ?, raw_json = ?, last_synced_at = ?, removed_at = NULL, removed_reason = NULL WHERE id = ?"
-    ).bind(task.label, task.required ? 1 : 0, task.strictNew ? 1 : 0, goals.hardGoal, goals.operationalGoal, JSON.stringify(task.raw), changedAt, current.id).run();
+      "UPDATE monitor_tasks SET label = ?, required = ?, strict_new = ?, operational_goal = ?, raw_json = ?, last_synced_at = ?, removed_at = NULL, removed_reason = NULL WHERE id = ?"
+    ).bind(task.label, task.required ? 1 : 0, task.strictNew ? 1 : 0, operationalGoal, JSON.stringify(task.raw), changedAt, current.id).run();
     if (changed) {
       await recordTaskChange(env, monitor.id, current.id, task.externalId, "updated", changedAt, before, after);
       updatedCount += 1;
@@ -1242,16 +1294,26 @@ async function recalculateMonitor(env: Env, monitor: MonitorRow) {
     "SELECT * FROM baseline_overrides WHERE monitor_id = ? AND active = 1"
   ).bind(monitor.id))).map((row) => [row.task_id, row]));
   const taskonTask = tasks.find((task) => task.platform === "taskon") ?? null;
+  const configuredRequiredSocial = tasks.filter((task) => (
+    isSocialPlatform(task.platform)
+    && Boolean(task.required)
+    && task.goal_configured_at != null
+    && task.hard_goal > 0
+  ));
+  const participantHardGoal = Math.max(0, ...configuredRequiredSocial.map((task) => task.hard_goal));
+  const participantOperationalGoal = Math.max(0, ...configuredRequiredSocial.map((task) => (
+    Math.round(task.hard_goal * targetRateForPlatform(task.platform, policy))
+  )));
   let participantForecast: ReturnType<typeof computeForecast> | null = null;
 
-  if (taskonTask?.current_value != null) {
+  if (taskonTask?.current_value != null && configuredRequiredSocial.length > 0) {
     const participantSnapshots = await all<{ value: number; captured_at: string }>(env.DB.prepare(
       "SELECT value, captured_at FROM snapshots WHERE task_id = ? AND is_estimated = 0 ORDER BY captured_at ASC"
     ).bind(taskonTask.id));
     participantForecast = computeForecast({
       current: taskonTask.current_value,
-      hardGoal: monitor.base_goal,
-      operationalGoal: Math.round(monitor.base_goal * taskonTargetRate(tasks, policy)),
+      hardGoal: participantHardGoal,
+      operationalGoal: participantOperationalGoal,
       endAt: Date.parse(monitor.end_at),
       nowAt: Date.now(),
       points: participantSnapshots.map((point) => ({ value: point.value, at: Date.parse(point.captured_at) })),
@@ -1263,15 +1325,21 @@ async function recalculateMonitor(env: Env, monitor: MonitorRow) {
   }
 
   for (const task of tasks) {
-    const operatingRate = task.platform === "taskon" ? 0 : targetRateForPlatform(task.platform, policy);
-    const hardGoal = task.platform === "taskon" ? 0 : monitor.base_goal;
-    const operationalGoal = task.platform === "taskon" ? 0 : Math.round(hardGoal * operatingRate);
-    await env.DB.prepare("UPDATE monitor_tasks SET hard_goal = ?, operational_goal = ? WHERE id = ?")
-      .bind(hardGoal, operationalGoal, task.id).run();
     if (task.platform === "taskon") {
+      await env.DB.prepare("UPDATE monitor_tasks SET hard_goal = 0, operational_goal = 0 WHERE id = ?").bind(task.id).run();
       await env.DB.prepare("UPDATE alerts SET resolved_at = ? WHERE task_id = ? AND code IN ('forecast_risk','baseline_gap') AND resolved_at IS NULL").bind(nowIso(), task.id).run();
       continue;
     }
+    if (!isSocialPlatform(task.platform)) continue;
+    if (!task.goal_configured_at || task.hard_goal <= 0) {
+      await env.DB.prepare("UPDATE monitor_tasks SET hard_goal = 0, operational_goal = 0 WHERE id = ?").bind(task.id).run();
+      await env.DB.prepare("UPDATE alerts SET resolved_at = ? WHERE task_id = ? AND code IN ('forecast_risk','delivery_mismatch','baseline_gap') AND resolved_at IS NULL").bind(nowIso(), task.id).run();
+      continue;
+    }
+    const hardGoal = task.hard_goal;
+    const operationalGoal = Math.round(hardGoal * targetRateForPlatform(task.platform, policy));
+    await env.DB.prepare("UPDATE monitor_tasks SET operational_goal = ? WHERE id = ?")
+      .bind(operationalGoal, task.id).run();
     if (task.current_value == null) continue;
     const snapshotsForTask = await all<{ value: number; captured_at: string }>(env.DB.prepare("SELECT value, captured_at FROM snapshots WHERE task_id = ? AND is_estimated = 0 ORDER BY captured_at ASC").bind(task.id));
     const baselineEstimate = baselineEstimates.get(task.id);
@@ -1587,20 +1655,25 @@ async function updateScreenshotQueueStatus(env: Env, paused: boolean) {
 async function monitorDetail(env: Env, monitorId: string) {
   const monitor = await one<MonitorRow>(env.DB.prepare("SELECT * FROM monitors WHERE id = ?").bind(monitorId));
   if (!monitor) return null;
-  const effectivePolicy = normalizePolicy(parseJson(monitor.policy_json, await getGlobalPolicy(env)));
-  const tasks = await all<TaskRow>(env.DB.prepare("SELECT * FROM monitor_tasks WHERE monitor_id = ? AND removed_at IS NULL ORDER BY CASE platform WHEN 'taskon' THEN 0 WHEN 'x' THEN 1 WHEN 'telegram' THEN 2 ELSE 3 END, label").bind(monitorId));
-  const retiredTasks = await all<TaskRow>(env.DB.prepare("SELECT * FROM monitor_tasks WHERE monitor_id = ? AND removed_at IS NOT NULL ORDER BY removed_at DESC, label").bind(monitorId));
-  const enriched: Array<TaskRow & Dict> = [];
-  for (const task of tasks) {
-    const forecast = await one<Record<string, unknown>>(env.DB.prepare("SELECT * FROM forecasts WHERE task_id = ? ORDER BY generated_at DESC LIMIT 1").bind(task.id));
-    const snapshotsRows = await all<Record<string, unknown>>(env.DB.prepare("SELECT captured_at, value, precision, is_estimated FROM snapshots WHERE task_id = ? AND is_estimated = 0 ORDER BY captured_at DESC LIMIT 48").bind(task.id));
-    const estimate = isSocialPlatform(task.platform)
-      ? await one<BaselineEstimateRow>(env.DB.prepare("SELECT * FROM baseline_estimates WHERE task_id = ? AND active = 1 ORDER BY generated_at DESC LIMIT 1").bind(task.id))
-      : null;
-    const baselineOverride = isSocialPlatform(task.platform)
-      ? await one<BaselineOverrideRow>(env.DB.prepare("SELECT * FROM baseline_overrides WHERE task_id = ? AND active = 1 ORDER BY created_at DESC LIMIT 1").bind(task.id))
-      : null;
-    const firstObserved = await one<{ captured_at: string }>(env.DB.prepare("SELECT captured_at FROM snapshots WHERE task_id = ? AND is_estimated = 0 ORDER BY captured_at ASC LIMIT 1").bind(task.id));
+  const [globalPolicy, tasks, retiredTasks] = await Promise.all([
+    getGlobalPolicy(env),
+    all<TaskRow>(env.DB.prepare("SELECT * FROM monitor_tasks WHERE monitor_id = ? AND removed_at IS NULL ORDER BY CASE platform WHEN 'taskon' THEN 0 WHEN 'x' THEN 1 WHEN 'telegram' THEN 2 ELSE 3 END, label").bind(monitorId)),
+    all<TaskRow>(env.DB.prepare("SELECT * FROM monitor_tasks WHERE monitor_id = ? AND removed_at IS NOT NULL ORDER BY removed_at DESC, label").bind(monitorId)),
+  ]);
+  const effectivePolicy = normalizePolicy(parseJson(monitor.policy_json, globalPolicy));
+  const enriched: Array<TaskRow & Dict> = await Promise.all(tasks.map(async (task) => {
+    const social = isSocialPlatform(task.platform);
+    const [forecast, snapshotsRows, estimate, baselineOverride, firstObserved] = await Promise.all([
+      one<Record<string, unknown>>(env.DB.prepare("SELECT * FROM forecasts WHERE task_id = ? ORDER BY generated_at DESC LIMIT 1").bind(task.id)),
+      all<Record<string, unknown>>(env.DB.prepare("SELECT captured_at, value, precision, is_estimated FROM snapshots WHERE task_id = ? AND is_estimated = 0 ORDER BY captured_at DESC LIMIT 48").bind(task.id)),
+      social
+        ? one<BaselineEstimateRow>(env.DB.prepare("SELECT * FROM baseline_estimates WHERE task_id = ? AND active = 1 ORDER BY generated_at DESC LIMIT 1").bind(task.id))
+        : Promise.resolve(null),
+      social
+        ? one<BaselineOverrideRow>(env.DB.prepare("SELECT * FROM baseline_overrides WHERE task_id = ? AND active = 1 ORDER BY created_at DESC LIMIT 1").bind(task.id))
+        : Promise.resolve(null),
+      one<{ captured_at: string }>(env.DB.prepare("SELECT captured_at FROM snapshots WHERE task_id = ? AND is_estimated = 0 ORDER BY captured_at ASC LIMIT 1").bind(task.id)),
+    ]);
     const supportsGapMonitoring = isSocialPlatform(task.platform);
     const taskStartAt = Date.parse(task.tracking_start_at ?? monitor.start_at);
     const gapHours = supportsGapMonitoring
@@ -1609,7 +1682,9 @@ async function monitorDetail(env: Env, monitorId: string) {
     const baselineEstimate = estimate
       ? { ...estimate, details: parseJson<Dict>(estimate.details_json, {}) }
       : null;
-    const parsedForecast = forecast ? { ...forecast, details: parseJson<Record<string, unknown>>(String(forecast.details_json ?? ""), {}) } : null;
+    const parsedForecast = forecast && (task.platform === "taskon" || task.goal_configured_at)
+      ? { ...forecast, details: parseJson<Record<string, unknown>>(String(forecast.details_json ?? ""), {}) }
+      : null;
     const capturedBaselineOnTime = task.baseline_value != null && task.baseline_at != null && Date.parse(task.baseline_at) - taskStartAt <= 2 * 3_600_000;
     const effectiveBaseline = isSocialPlatform(task.platform)
       ? baselineOverride?.value ?? baselineEstimate?.p50 ?? (capturedBaselineOnTime ? task.baseline_value : null)
@@ -1621,8 +1696,9 @@ async function monitorDetail(env: Env, monitorId: string) {
         : { low: task.current_value - effectiveBaseline, mid: task.current_value - effectiveBaseline, high: task.current_value - effectiveBaseline }
       : null;
     const currentAgeHours = task.current_at ? Math.max(0, (Date.now() - Date.parse(task.current_at)) / 3_600_000) : null;
-    enriched.push({
+    return {
       ...task,
+      goalConfigured: task.goal_configured_at != null,
       forecast: parsedForecast,
       snapshots: snapshotsRows.reverse(),
       baselineEstimate,
@@ -1638,12 +1714,14 @@ async function monitorDetail(env: Env, monitorId: string) {
         status: baselineOverride ? "manual" : !supportsGapMonitoring || gapHours <= 2 ? "captured" : baselineEstimate ? "estimated" : "missing",
         firstObservedAt: firstObserved?.captured_at ?? null,
       },
-    });
-  }
+    };
+  }));
   const deliverySummary = summarizeDelivery(enriched);
-  const alertsRows = await all<Record<string, unknown>>(env.DB.prepare("SELECT * FROM alerts WHERE monitor_id = ? AND resolved_at IS NULL ORDER BY created_at DESC LIMIT 30").bind(monitorId));
-  const evidenceRowsRaw = await all<Record<string, unknown>>(env.DB.prepare("SELECT * FROM evidence WHERE monitor_id = ? AND platform IN ('x','telegram','discord') ORDER BY captured_at DESC LIMIT 100").bind(monitorId));
-  const extractionRows = await all<Record<string, unknown>>(env.DB.prepare("SELECT * FROM extraction_audits WHERE monitor_id = ? ORDER BY created_at DESC LIMIT 200").bind(monitorId));
+  const [alertsRows, evidenceRowsRaw, extractionRows] = await Promise.all([
+    all<Record<string, unknown>>(env.DB.prepare("SELECT * FROM alerts WHERE monitor_id = ? AND resolved_at IS NULL ORDER BY created_at DESC LIMIT 30").bind(monitorId)),
+    all<Record<string, unknown>>(env.DB.prepare("SELECT * FROM evidence WHERE monitor_id = ? AND platform IN ('x','telegram','discord') ORDER BY captured_at DESC LIMIT 100").bind(monitorId)),
+    all<Record<string, unknown>>(env.DB.prepare("SELECT * FROM extraction_audits WHERE monitor_id = ? ORDER BY created_at DESC LIMIT 200").bind(monitorId)),
+  ]);
   const evidenceRows: Array<Record<string, unknown>> = evidenceRowsRaw.map((row) => ({
     ...row,
     extraction: extractionRows.find((item) => item.evidence_id === row.id) ?? null,
@@ -1653,30 +1731,50 @@ async function monitorDetail(env: Env, monitorId: string) {
   const primaryTask = deliverySummary.primaryTask
     ? enriched.find((task) => task.id === deliverySummary.primaryTask?.taskId) ?? null
     : null;
-  const timelineRows = primaryTask
-    ? await all<{ captured_at: string; value: number; precision: string; source: string }>(env.DB.prepare("SELECT captured_at, value, precision, source FROM snapshots WHERE task_id = ? AND is_estimated = 0 ORDER BY captured_at DESC LIMIT 1000").bind(primaryTask.id))
-    : [];
-  const baselineReference = Number(primaryTask?.effectiveBaseline);
-  const actual = timelineRows.reverse().map((point) => ({
-    ...point,
-    value: Number.isFinite(baselineReference) ? point.value - baselineReference : point.value,
+  const timelineSeries = await Promise.all(enriched.filter((item) => isSocialPlatform(item.platform)).map(async (task) => {
+    const timelineRows = await all<{ captured_at: string; value: number; precision: string; source: string }>(env.DB.prepare(
+      "SELECT captured_at, value, precision, source FROM snapshots WHERE task_id = ? AND is_estimated = 0 ORDER BY captured_at DESC LIMIT 1000"
+    ).bind(task.id));
+    const baselineReference = task.effectiveBaseline == null ? null : Number(task.effectiveBaseline);
+    const taskActual = baselineReference == null || !Number.isFinite(baselineReference)
+      ? []
+      : timelineRows.reverse().map((point) => ({ ...point, value: point.value - baselineReference }));
+    const estimate = task.baselineEstimate as (BaselineEstimateRow & { details: Dict }) | null | undefined;
+    const taskEstimated = Array.isArray(estimate?.details?.curve)
+      ? (estimate.details.curve as Array<{ at: string; p10: number; p50: number; p90: number }>).map((point) => ({
+          at: point.at,
+          p10: point.p10 - estimate.p90,
+          p50: point.p50 - estimate.p50,
+          p90: point.p90 - estimate.p10,
+        }))
+      : [];
+    const taskForecast = task.forecast as { details?: Dict } | null | undefined;
+    return {
+      taskId: task.id,
+      label: task.label,
+      platform: task.platform,
+      metricType: task.metric_type,
+      required: Boolean(task.required),
+      goalConfigured: task.goal_configured_at != null,
+      hardGoal: task.goal_configured_at ? Number(task.hard_goal) : null,
+      operationalGoal: task.goal_configured_at ? Number(task.operational_goal) : null,
+      actual: taskActual,
+      estimated: taskEstimated,
+      forecast: Array.isArray(taskForecast?.details?.trajectory) ? taskForecast.details.trajectory : [],
+    };
   }));
-  const primaryEstimate = primaryTask?.baselineEstimate as (BaselineEstimateRow & { details: Dict }) | null | undefined;
-  const estimatedTimeline = Array.isArray(primaryEstimate?.details?.curve)
-    ? (primaryEstimate.details.curve as Array<{ at: string; p10: number; p50: number; p90: number }>).map((point) => ({
-      at: point.at,
-      p10: point.p10 - primaryEstimate.p90,
-      p50: point.p50 - primaryEstimate.p50,
-      p90: point.p90 - primaryEstimate.p10,
-    }))
-    : [];
-  const participationTimeline = taskonTask
-    ? (await all<{ captured_at: string; value: number; precision: string; source: string }>(env.DB.prepare(
-        "SELECT captured_at, value, precision, source FROM snapshots WHERE task_id = ? AND is_estimated = 0 ORDER BY captured_at DESC LIMIT 1000"
-      ).bind(taskonTask.id))).reverse()
-    : [];
-  const interventionRows = await all<Record<string, unknown>>(env.DB.prepare("SELECT * FROM interventions WHERE monitor_id = ? ORDER BY happened_at DESC LIMIT 30").bind(monitorId));
-  const taskChangeRows = await all<Record<string, unknown>>(env.DB.prepare("SELECT * FROM task_changes WHERE monitor_id = ? ORDER BY changed_at DESC LIMIT 100").bind(monitorId));
+  const primarySeries = timelineSeries.find((series) => series.taskId === primaryTask?.id) ?? null;
+  const actual = primarySeries?.actual ?? [];
+  const estimatedTimeline = primarySeries?.estimated ?? [];
+  const [participationTimeline, interventionRows, taskChangeRows] = await Promise.all([
+    taskonTask
+      ? all<{ captured_at: string; value: number; precision: string; source: string }>(env.DB.prepare(
+          "SELECT captured_at, value, precision, source FROM snapshots WHERE task_id = ? AND is_estimated = 0 ORDER BY captured_at DESC LIMIT 1000"
+        ).bind(taskonTask.id)).then((rows) => rows.reverse())
+      : Promise.resolve([]),
+    all<Record<string, unknown>>(env.DB.prepare("SELECT * FROM interventions WHERE monitor_id = ? ORDER BY happened_at DESC LIMIT 30").bind(monitorId)),
+    all<Record<string, unknown>>(env.DB.prepare("SELECT * FROM task_changes WHERE monitor_id = ? ORDER BY changed_at DESC LIMIT 100").bind(monitorId)),
+  ]);
   const now = Date.now();
   const interventionsRows = interventionRows.map((row) => {
     const happenedAt = Date.parse(String(row.happened_at));
@@ -1693,11 +1791,13 @@ async function monitorDetail(env: Env, monitorId: string) {
     };
   });
   const startOfUtcDay = `${nowIso().slice(0, 10)}T00:00:00.000Z`;
-  const browserUsage = await one<{ total: number }>(env.DB.prepare("SELECT COALESCE(SUM(browser_ms), 0) AS total FROM screenshot_attempts WHERE finished_at >= ?").bind(startOfUtcDay));
-  const pendingEvidence = await one<{ count: number }>(env.DB.prepare("SELECT COUNT(*) AS count FROM evidence WHERE monitor_id = ? AND kind IN ('baseline','final') AND platform IN ('x','telegram','discord') AND object_key IS NULL AND status IN ('pending','processing','retry_wait','quota_wait')").bind(monitorId));
   const baselineTotal = tasks.filter((task) => isSocialPlatform(task.platform)).length;
-  const baselineCompleted = await one<{ count: number }>(env.DB.prepare("SELECT COUNT(DISTINCT task_id) AS count FROM evidence WHERE monitor_id = ? AND kind = 'baseline' AND platform IN ('x','telegram','discord') AND object_key IS NOT NULL").bind(monitorId));
-  const baselineFailed = await one<{ count: number }>(env.DB.prepare("SELECT COUNT(*) AS count FROM evidence WHERE monitor_id = ? AND kind = 'baseline' AND platform IN ('x','telegram','discord') AND object_key IS NULL AND status IN ('failed','blocked')").bind(monitorId));
+  const [browserUsage, pendingEvidence, baselineCompleted, baselineFailed] = await Promise.all([
+    one<{ total: number }>(env.DB.prepare("SELECT COALESCE(SUM(browser_ms), 0) AS total FROM screenshot_attempts WHERE finished_at >= ?").bind(startOfUtcDay)),
+    one<{ count: number }>(env.DB.prepare("SELECT COUNT(*) AS count FROM evidence WHERE monitor_id = ? AND kind IN ('baseline','final') AND platform IN ('x','telegram','discord') AND object_key IS NULL AND status IN ('pending','processing','retry_wait','quota_wait')").bind(monitorId)),
+    one<{ count: number }>(env.DB.prepare("SELECT COUNT(DISTINCT task_id) AS count FROM evidence WHERE monitor_id = ? AND kind = 'baseline' AND platform IN ('x','telegram','discord') AND object_key IS NOT NULL").bind(monitorId)),
+    one<{ count: number }>(env.DB.prepare("SELECT COUNT(*) AS count FROM evidence WHERE monitor_id = ? AND kind = 'baseline' AND platform IN ('x','telegram','discord') AND object_key IS NULL AND status IN ('failed','blocked')").bind(monitorId)),
+  ]);
   const latestEvidence = evidenceRows.find((row) => isSocialPlatform(String(row["platform"])) && row["kind"] === "baseline") ?? null;
   const primaryForecast = primaryTask?.forecast as { details?: Dict } | null | undefined;
   const participantForecast = enrichedTaskon?.forecast as (Record<string, unknown> & { details?: Dict }) | null | undefined;
@@ -1729,6 +1829,7 @@ async function monitorDetail(env: Env, monitorId: string) {
     },
     deliverySummary,
     timeline: {
+      series: timelineSeries,
       actual,
       estimated: estimatedTimeline,
       forecast: Array.isArray(primaryForecast?.details?.trajectory) ? primaryForecast.details.trajectory : [],
@@ -1765,17 +1866,17 @@ async function dashboard(env: Env) {
   const allMonitorRows = await all<MonitorRow>(env.DB.prepare("SELECT * FROM monitors ORDER BY end_at ASC"));
   const monitorRows = allMonitorRows.filter((row) => !row.archived_at && row.deletion_status !== "deleting");
   const archivedRows = allMonitorRows.filter((row) => Boolean(row.archived_at) || row.deletion_status === "deleting");
-  const monitorDetails = [];
-  for (const monitor of monitorRows) monitorDetails.push(await monitorDetail(env, monitor.id));
-  const archivedMonitors = [];
-  for (const monitor of archivedRows) archivedMonitors.push(await monitorDetail(env, monitor.id));
-  const globalPolicy = await getGlobalPolicy(env);
-  const stats = await one<{ total: number; complete_curves: number; complete_campaigns: number }>(env.DB.prepare("SELECT COUNT(*) AS total, SUM(CASE WHEN curve_coverage >= 0.8 THEN 1 ELSE 0 END) AS complete_curves, SUM(CASE WHEN curve_coverage >= 0.8 THEN 1 ELSE 0 END) AS complete_campaigns FROM historical_campaigns"));
-  const cpa = await one<{ avg: number }>(env.DB.prepare("SELECT AVG(budget_usd / participants) AS avg FROM historical_campaigns WHERE participants > 0"));
-  const model = await one<Record<string, unknown>>(env.DB.prepare("SELECT * FROM model_versions WHERE status = 'active' ORDER BY created_at DESC LIMIT 1"));
-  const lastRun = await one<Record<string, unknown>>(env.DB.prepare("SELECT * FROM ingestion_runs ORDER BY started_at DESC LIMIT 1"));
-  const screenshots = await screenshotQueueDetail(env);
-  const archiveRows = await all<ArchiveRow>(env.DB.prepare("SELECT * FROM archives ORDER BY created_at DESC LIMIT 120"));
+  const [monitorDetails, archivedMonitors, globalPolicy, stats, cpa, model, lastRun, screenshots, archiveRows] = await Promise.all([
+    Promise.all(monitorRows.map((monitor) => monitorDetail(env, monitor.id))),
+    Promise.all(archivedRows.map((monitor) => monitorDetail(env, monitor.id))),
+    getGlobalPolicy(env),
+    one<{ total: number; complete_curves: number; complete_campaigns: number }>(env.DB.prepare("SELECT COUNT(*) AS total, SUM(CASE WHEN curve_coverage >= 0.8 THEN 1 ELSE 0 END) AS complete_curves, SUM(CASE WHEN curve_coverage >= 0.8 THEN 1 ELSE 0 END) AS complete_campaigns FROM historical_campaigns")),
+    one<{ avg: number }>(env.DB.prepare("SELECT AVG(budget_usd / participants) AS avg FROM historical_campaigns WHERE participants > 0")),
+    one<Record<string, unknown>>(env.DB.prepare("SELECT * FROM model_versions WHERE status = 'active' ORDER BY created_at DESC LIMIT 1")),
+    one<Record<string, unknown>>(env.DB.prepare("SELECT * FROM ingestion_runs ORDER BY started_at DESC LIMIT 1")),
+    screenshotQueueDetail(env),
+    all<ArchiveRow>(env.DB.prepare("SELECT * FROM archives ORDER BY created_at DESC LIMIT 120")),
+  ]);
   const dataScheduler = {
     lastRunAt: lastRun?.started_at ?? monitorRows.map((row) => row.last_run_at).filter(Boolean).sort().at(-1) ?? null,
     nextRunAt: nextHourAt(),
@@ -1866,7 +1967,7 @@ function rowsForWorkbook(source: Awaited<ReturnType<typeof archiveSourceData>>, 
     },
     {
       name: "社媒任务",
-      rows: [["活动ID", "任务ID", "平台", "指标", "任务", "状态", "追踪起点（上海）", "移除时间（上海）", "必做", "严格新增", "截图基线", "有效基线", "基线来源", "当前总量", "净增长", "硬标准", "硬标准缺口", "运营目标", "运营目标缺口", "预测状态", "数据时间（上海）", "来源"], ...socialTasks.map((task) => {
+      rows: [["活动ID", "任务ID", "平台", "指标", "任务", "状态", "追踪起点（上海）", "移除时间（上海）", "必做", "严格新增", "目标状态", "目标设置时间（上海）", "截图基线", "有效基线", "基线来源", "当前总量", "净增长", "硬标准", "硬标准缺口", "运营目标", "运营目标缺口", "预测状态", "数据时间（上海）", "来源"], ...socialTasks.map((task) => {
         const estimate = estimateByTask.get(task.id);
         const override = overrideByTask.get(task.id);
         const baseline = Number(override?.value ?? estimate?.p50 ?? task.baseline_value);
@@ -1874,7 +1975,7 @@ function rowsForWorkbook(source: Awaited<ReturnType<typeof archiveSourceData>>, 
         const growth = hasData ? Number(task.current_value) - baseline : null;
         const baselineSource = override ? "人工填写" : estimate ? "系统估算" : task.baseline_value != null ? "自动采集" : "缺失";
         const forecast = latestForecast.get(task.id);
-        return [task.monitor_id, task.id, task.platform, task.metric_type, task.label, task.removed_at ? "已移除" : "监控中", archiveTime(task.tracking_start_at), archiveTime(task.removed_at), Boolean(task.required), Boolean(task.strict_new), task.baseline_value,
+        return [task.monitor_id, task.id, task.platform, task.metric_type, task.label, task.removed_at ? "已移除" : "监控中", archiveTime(task.tracking_start_at), archiveTime(task.removed_at), Boolean(task.required), Boolean(task.strict_new), task.goal_configured_at ? "已设置" : "待设置", archiveTime(task.goal_configured_at), task.baseline_value,
           hasData ? baseline : null, baselineSource, task.current_value, growth, task.hard_goal, growth == null ? null : Math.max(0, task.hard_goal - growth),
           task.operational_goal, growth == null ? null : Math.max(0, task.operational_goal - growth), forecast?.status ?? "data_missing",
           archiveTime(task.current_at), task.source_url];
@@ -2053,6 +2154,38 @@ async function updatePolicy(env: Env, monitorId: string | null, body: Dict) {
   return policy;
 }
 
+async function updateTaskTarget(env: Env, monitorId: string, taskId: string, body: Dict) {
+  const monitor = await one<MonitorRow>(env.DB.prepare("SELECT * FROM monitors WHERE id = ?").bind(monitorId));
+  if (!monitor) return { error: "监控不存在", status: 404 };
+  if (monitor.archived_at || monitor.deletion_status || !["active", "paused"].includes(monitor.status)) {
+    return { error: "当前活动目标只读", status: 409 };
+  }
+  const task = await one<TaskRow>(env.DB.prepare("SELECT * FROM monitor_tasks WHERE id = ? AND monitor_id = ?").bind(taskId, monitorId));
+  if (!task) return { error: "任务不存在", status: 404 };
+  if (task.removed_at) return { error: "任务已从 Taskon 移除，不能修改目标", status: 409 };
+  if (!isSocialPlatform(task.platform)) return { error: "Taskon 参与人数不设置社媒目标", status: 409 };
+  const hardGoal = Number(body.hardGoal);
+  if (!Number.isInteger(hardGoal) || hardGoal <= 0) return { error: "请输入有效的正整数目标", status: 400 };
+  if (task.goal_configured_at && task.hard_goal === hardGoal) return { data: await monitorDetail(env, monitorId), status: 200 };
+
+  const policy = normalizePolicy(parseJson(monitor.policy_json, await getGlobalPolicy(env)));
+  const goals = goalsForTask(hardGoal, task.platform, policy);
+  const changedAt = nowIso();
+  await env.DB.batch([
+    env.DB.prepare("UPDATE monitor_tasks SET hard_goal = ?, operational_goal = ?, goal_configured_at = ? WHERE id = ?")
+      .bind(goals.hardGoal, goals.operationalGoal, changedAt, task.id),
+    env.DB.prepare("UPDATE monitors SET updated_at = ? WHERE id = ?").bind(changedAt, monitor.id),
+    env.DB.prepare("INSERT INTO task_changes (id, monitor_id, task_id, external_id, change_type, changed_at, before_json, after_json) VALUES (?, ?, ?, ?, 'target_updated', ?, ?, ?)")
+      .bind(
+        crypto.randomUUID(), monitor.id, task.id, task.external_id, changedAt,
+        JSON.stringify({ hardGoal: task.goal_configured_at ? task.hard_goal : null, operationalGoal: task.goal_configured_at ? task.operational_goal : null, goalConfiguredAt: task.goal_configured_at }),
+        JSON.stringify({ hardGoal: goals.hardGoal, operationalGoal: goals.operationalGoal, goalConfiguredAt: changedAt }),
+      ),
+  ]);
+  await recalculateMonitor(env, { ...monitor, updated_at: changedAt });
+  return { data: await monitorDetail(env, monitorId), status: 200 };
+}
+
 async function saveBaselineOverride(env: Env, monitorId: string, taskId: string, body: Dict, restoredFromId: string | null = null) {
   const monitor = await one<MonitorRow>(env.DB.prepare("SELECT * FROM monitors WHERE id = ?").bind(monitorId));
   const task = await one<TaskRow>(env.DB.prepare("SELECT * FROM monitor_tasks WHERE id = ? AND monitor_id = ?").bind(taskId, monitorId));
@@ -2180,7 +2313,10 @@ async function handleApi(request: Request, env: Env, ctx: ExecutionContext) {
     if (url.pathname === "/api/monitors" && method === "POST") {
       await bootstrap(env);
       const body = await request.json() as Dict;
-      const monitor = await createMonitor(env, String(body.url ?? body.taskonUrl ?? ""), Number(body.baseGoal));
+      const taskGoals = body.taskGoals && typeof body.taskGoals === "object" && !Array.isArray(body.taskGoals)
+        ? body.taskGoals as Dict
+        : null;
+      const monitor = await createMonitor(env, String(body.url ?? body.taskonUrl ?? ""), Number(body.baseGoal), true, taskGoals);
       ctx.waitUntil(processEvidenceQueue(env, 6, monitor.id, "registration"));
       return json(await monitorDetail(env, monitor.id), { status: 201 });
     }
@@ -2226,6 +2362,11 @@ async function handleApi(request: Request, env: Env, ctx: ExecutionContext) {
     if (policyMatch && method === "PUT") {
       const body = await request.json() as Dict;
       return json(await updatePolicy(env, policyMatch[1], body));
+    }
+    const targetMatch = url.pathname.match(/^\/api\/monitors\/([^/]+)\/tasks\/([^/]+)\/target$/);
+    if (targetMatch && method === "PUT") {
+      const result = await updateTaskTarget(env, targetMatch[1], decodeURIComponent(targetMatch[2]), await request.json() as Dict);
+      return result.data ? json(result.data, { status: result.status }) : json({ error: result.error }, { status: result.status });
     }
     const interventionMatch = url.pathname.match(/^\/api\/monitors\/([^/]+)\/interventions$/);
     if (interventionMatch && method === "POST") {
@@ -2389,7 +2530,7 @@ async function handleApi(request: Request, env: Env, ctx: ExecutionContext) {
     const raw = error instanceof Error ? error.message : String(error);
     const message = /Taskon 返回|Taskon 数据为空/i.test(raw) ? "Taskon 暂时不可用" : /unique|constraint|database/i.test(raw) ? "数据保存失败" : raw;
     ctx.waitUntil(Promise.resolve());
-    return json({ error: message }, { status: 500 });
+    return json({ error: message }, { status: error instanceof ApiError ? error.status : 500 });
   }
 }
 

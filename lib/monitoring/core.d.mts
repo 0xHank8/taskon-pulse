@@ -63,5 +63,5 @@ export function computeDeliveryForecast(input: {
 }): ForecastResult & { retentionRate: number; participantForecast: { p10: number | null; p50: number | null; p90: number | null } };
 export function summarizeDelivery(tasks: Array<Record<string, unknown>>): {
   status: "red" | "yellow" | "green" | "data_missing";
-  taskCount: number; missingCount: number; primaryTask: DeliveryItem | null; items: DeliveryItem[];
+  taskCount: number; missingCount: number; unconfiguredCount: number; primaryTask: DeliveryItem | null; items: DeliveryItem[];
 };

@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { campaignDisplayName } from "../lib/monitoring/names.mjs";
 
 type Risk = "red" | "yellow" | "green" | "data_missing";
 type TimelinePoint = { captured_at: string; value: number; precision?: string; source?: string };
@@ -20,6 +21,7 @@ type Task = {
   strict_new: number; hard_goal: number; operational_goal: number; baseline_value: number | null;
   baseline_at: string | null; current_value: number | null; current_at: string | null; precision: string;
   tracking_start_at: string | null; last_synced_at: string | null; removed_at: string | null; removed_reason: string | null;
+  goal_configured_at: string | null; goalConfigured: boolean;
   effectiveBaseline: number | null; actualGrowth: number | null;
   baselineSource: "manual" | "estimated" | "captured" | "missing";
   baselineOverride: BaselineOverride | null;
@@ -80,11 +82,23 @@ type Monitor = {
   evidence: Evidence[]; interventions: Intervention[];
   participationSummary: { current: number | null; firstObserved: number | null; changeSinceMonitoring: number | null; updatedAt: string | null; forecast: { p10: number; p50: number; p90: number; probability: number | null; trajectory: ForecastPoint[] } | null };
   deliverySummary: {
-    status: Risk; taskCount: number; missingCount: number;
+    status: Risk; taskCount: number; missingCount: number; unconfiguredCount: number;
     primaryTask: DeliveryItem | null; items: DeliveryItem[];
   };
-  timeline: { actual: TimelinePoint[]; estimated: ForecastPoint[]; forecast: ForecastPoint[]; participation: TimelinePoint[]; participationForecast: ForecastPoint[]; hardGoal: number; operationalGoal: number; taskId: string | null; label: string | null; platform: string | null };
+  timeline: { series: TimelineSeries[]; actual: TimelinePoint[]; estimated: ForecastPoint[]; forecast: ForecastPoint[]; participation: TimelinePoint[]; participationForecast: ForecastPoint[]; hardGoal: number; operationalGoal: number; taskId: string | null; label: string | null; platform: string | null };
   capture: { configured: boolean; todayBrowserMs: number; freeDailyLimitMs: number; pending: number; baselineTotal: number; baselineCompleted: number; baselineFailed: number; lastStatus: string | null };
+};
+type TimelineSeries = {
+  taskId: string; label: string; platform: string; metricType: string; required: boolean;
+  goalConfigured: boolean; hardGoal: number | null; operationalGoal: number | null;
+  actual: TimelinePoint[]; estimated: ForecastPoint[]; forecast: ForecastPoint[];
+};
+type PreviewTask = {
+  externalId: string; platform: string; metricType: string; label: string; sourceUrl: string;
+  required: boolean; strictNew: boolean;
+};
+type MonitorPreview = {
+  taskonId: string; name: string; endAt: string; tasks: PreviewTask[];
 };
 type DeliveryItem = {
   taskId: string; label: string; platform: string; metricType: string; baseline: number | null; current: number | null;
@@ -165,6 +179,13 @@ function progress(value: number | null, goal: number) {
   return Math.max(0, Math.min(100, ((value ?? 0) / Math.max(1, goal)) * 100));
 }
 
+function policyTargetRate(platform: string, policy: Policy | null) {
+  if (platform === "x") return policy?.xTargetRate ?? 1.3;
+  if (platform === "telegram") return policy?.telegramTargetRate ?? 1.2;
+  if (platform === "discord") return policy?.discordTargetRate ?? 1.2;
+  return 1;
+}
+
 function progressVars(value: number) {
   return { "--value": `${value}%` } as CSSProperties;
 }
@@ -207,57 +228,108 @@ function Sparkline({ task }: { task: Task }) {
   </svg>;
 }
 
+const timelineColors = ["#5a4ee5", "#0f9f78", "#ef8b2c", "#3478d4", "#d04f8c", "#7b61a8", "#2d9aa6", "#a16c32"];
+
+function timelineColor(taskId: string) {
+  let hash = 0;
+  for (const character of taskId) hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
+  return timelineColors[hash % timelineColors.length];
+}
+
 function TimelineChart({ monitor }: { monitor: Monitor }) {
+  const series = monitor.timeline.series;
+  const taskSignature = series.map((item) => item.taskId).join("|");
+  const knownTaskIds = useRef(new Set(series.map((item) => item.taskId)));
+  const [visibleTaskIds, setVisibleTaskIds] = useState(() => series.map((item) => item.taskId));
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(() => monitor.timeline.taskId ?? series[0]?.taskId ?? null);
+
+  useEffect(() => {
+    const ids = series.map((item) => item.taskId);
+    const valid = new Set(ids);
+    const added = ids.filter((id) => !knownTaskIds.current.has(id));
+    setVisibleTaskIds((current) => [...current.filter((id) => valid.has(id)), ...added]);
+    setFocusedTaskId((current) => valid.has(current ?? "") ? current : monitor.timeline.taskId ?? ids[0] ?? null);
+    knownTaskIds.current = valid;
+  }, [taskSignature, monitor.timeline.taskId, series]);
+
   const chart = useMemo(() => {
-    const actual = monitor.timeline.actual;
-    const estimated = monitor.timeline.estimated ?? [];
-    const forecast = actual.length >= 2 ? monitor.timeline.forecast : [];
+    const selected = series.filter((item) => visibleTaskIds.includes(item.taskId));
+    const effectiveFocusedTaskId = visibleTaskIds.includes(focusedTaskId ?? "") ? focusedTaskId : visibleTaskIds[0] ?? null;
+    const focused = selected.find((item) => item.taskId === effectiveFocusedTaskId) ?? selected[0] ?? null;
+    const estimated = focused?.estimated ?? [];
+    const forecast = (focused?.actual.length ?? 0) >= 2 ? focused?.forecast ?? [] : [];
     const participation = monitor.timeline.participation ?? [];
     const participationForecast = monitor.timeline.participationForecast ?? [];
-    const start = Math.min(Date.parse(monitor.start_at), Date.parse(estimated[0]?.at ?? monitor.start_at), Date.parse(actual[0]?.captured_at ?? monitor.start_at), Date.parse(participation[0]?.captured_at ?? monitor.start_at));
-    const end = Math.max(start + 1, Date.parse(monitor.end_at), Date.parse(forecast.at(-1)?.at ?? monitor.end_at), Date.parse(participationForecast.at(-1)?.at ?? monitor.end_at));
-    const low = Math.min(0, ...actual.map((point) => point.value), ...estimated.map((point) => point.p10), ...forecast.map((point) => point.p10));
-    const high = Math.max(1, monitor.timeline.operationalGoal, ...actual.map((point) => point.value), ...estimated.map((point) => point.p90), ...forecast.map((point) => point.p90), ...participation.map((point) => point.value), ...participationForecast.map((point) => point.p90)) * 1.08;
+    const allActual = selected.flatMap((item) => item.actual);
+    const start = Math.min(
+      Date.parse(monitor.start_at),
+      ...allActual.map((point) => Date.parse(point.captured_at)),
+      ...estimated.map((point) => Date.parse(point.at)),
+      ...participation.map((point) => Date.parse(point.captured_at)),
+    );
+    const end = Math.max(
+      start + 1,
+      Date.parse(monitor.end_at),
+      ...forecast.map((point) => Date.parse(point.at)),
+      ...participationForecast.map((point) => Date.parse(point.at)),
+    );
+    const low = Math.min(0, ...allActual.map((point) => point.value), ...estimated.map((point) => point.p10), ...forecast.map((point) => point.p10));
+    const focusedGoals = focused?.goalConfigured ? [focused.hardGoal ?? 0, focused.operationalGoal ?? 0] : [];
+    const high = Math.max(1, ...focusedGoals, ...allActual.map((point) => point.value), ...estimated.map((point) => point.p90), ...forecast.map((point) => point.p90), ...participation.map((point) => point.value), ...participationForecast.map((point) => point.p90)) * 1.08;
     const width = 900; const height = 260; const left = 54; const right = 18; const top = 18; const bottom = 32;
     const x = (value: string | number) => left + ((typeof value === "number" ? value : Date.parse(value)) - start) / (end - start) * (width - left - right);
     const y = (value: number) => top + (1 - (value - low) / Math.max(1, high - low)) * (height - top - bottom);
-    const actualLine = actual.map((point) => `${x(point.captured_at)},${y(point.value)}`).join(" ");
+    const actualLines = selected.map((item) => ({
+      ...item,
+      color: timelineColor(item.taskId),
+      points: item.actual.map((point) => `${x(point.captured_at)},${y(point.value)}`).join(" "),
+    }));
     const estimateLine = estimated.map((point) => `${x(point.at)},${y(point.p50)}`).join(" ");
     const estimateBand = estimated.length ? [...estimated.map((point) => `${x(point.at)},${y(point.p90)}`), ...[...estimated].reverse().map((point) => `${x(point.at)},${y(point.p10)}`)].join(" ") : "";
     const forecastLine = forecast.map((point) => `${x(point.at)},${y(point.p50)}`).join(" ");
     const band = forecast.length ? [...forecast.map((point) => `${x(point.at)},${y(point.p90)}`), ...[...forecast].reverse().map((point) => `${x(point.at)},${y(point.p10)}`)].join(" ") : "";
     const participationLine = participation.map((point) => `${x(point.captured_at)},${y(point.value)}`).join(" ");
     const participationForecastLine = participationForecast.map((point) => `${x(point.at)},${y(point.p50)}`).join(" ");
-    return { actual, estimated, forecast, participation, participationForecast, start, end, width, height, left, right, top, bottom, x, y, actualLine, estimateLine, estimateBand, forecastLine, band, participationLine, participationForecastLine };
-  }, [monitor]);
+    return { selected, focused, estimated, forecast, participation, start, end, low, high, width, height, left, right, top, bottom, x, y, actualLines, estimateLine, estimateBand, forecastLine, band, participationLine, participationForecastLine };
+  }, [monitor, focusedTaskId, visibleTaskIds, series]);
 
-  if (chart.actual.length < 2 && chart.estimated.length < 2) return <div className="chart-empty"><strong>等待数据</strong><span>形成两个真实小时点后显示趋势</span></div>;
-  const sampleEvery = Math.max(1, Math.ceil(chart.actual.length / 80));
+  const toggleSeries = (taskId: string, checked: boolean) => {
+    const next = checked ? [...visibleTaskIds, taskId] : visibleTaskIds.filter((id) => id !== taskId);
+    setVisibleTaskIds(next);
+    if (!checked && focusedTaskId === taskId) setFocusedTaskId(next[0] ?? null);
+    if (checked && !focusedTaskId) setFocusedTaskId(taskId);
+  };
+  const hasChartData = chart.actualLines.some((item) => item.actual.length >= 2) || chart.estimated.length >= 2;
   return <div className="timeline-wrap">
-    <div className="chart-legend"><span><i className="actual-key" />社媒增长</span><span><i className="participation-key" />Taskon参与</span>{chart.estimated.length > 0 && <span><i className="estimate-key" />估算缺口</span>}<span><i className="forecast-key" />预测</span><span><i className="band-key" />预测区间</span><span><i className="hard-key" />硬标准</span><span><i className="operating-key" />运营目标</span></div>
-    <svg className="timeline-chart" viewBox={`0 0 ${chart.width} ${chart.height}`} role="img" aria-label="社媒实际交付趋势">
-      {[0, .25, .5, .75, 1].map((ratio) => <line key={ratio} x1={chart.left} y1={chart.y(monitor.timeline.operationalGoal * ratio)} x2={chart.width - chart.right} y2={chart.y(monitor.timeline.operationalGoal * ratio)} className="grid-line" />)}
-      <line x1={chart.left} y1={chart.y(monitor.timeline.hardGoal)} x2={chart.width - chart.right} y2={chart.y(monitor.timeline.hardGoal)} className="target-line hard-target" />
-      <line x1={chart.left} y1={chart.y(monitor.timeline.operationalGoal)} x2={chart.width - chart.right} y2={chart.y(monitor.timeline.operationalGoal)} className="target-line operating-target" />
-      <text x={chart.width - chart.right} y={chart.y(monitor.timeline.hardGoal) - 6} textAnchor="end" className="target-text hard-text">硬标准 {number.format(monitor.timeline.hardGoal)}</text>
-      <text x={chart.width - chart.right} y={chart.y(monitor.timeline.operationalGoal) - 6} textAnchor="end" className="target-text operating-text">运营目标 {number.format(monitor.timeline.operationalGoal)}</text>
+    <div className="timeline-task-switcher" aria-label="选择主图任务">{series.map((item) => {
+      const visible = visibleTaskIds.includes(item.taskId);
+      const focused = item.taskId === chart.focused?.taskId;
+      const color = timelineColor(item.taskId);
+      return <div className={`timeline-task-chip ${visible ? "visible" : ""} ${focused ? "focused" : ""}`} key={item.taskId} style={{ "--series-color": color } as CSSProperties}>
+        <input type="checkbox" checked={visible} onChange={(event) => toggleSeries(item.taskId, event.target.checked)} aria-label={`${visible ? "隐藏" : "显示"}${item.label}`} />
+        <button type="button" disabled={!visible} onClick={() => setFocusedTaskId(item.taskId)}><i />{item.label.replace(/^(?:Taskon|X|Telegram|Discord)\s*[·\-:]\s*/i, "")}</button>
+        <small>{!item.goalConfigured ? "待设置目标" : item.actual.length < 2 && item.estimated.length < 2 ? "等待数据" : focused ? "分析中" : `${item.actual.length} 点`}</small>
+      </div>;
+    })}</div>
+    <div className="chart-legend"><span><i className="participation-key" />Taskon参与</span>{chart.estimated.length > 0 && <span><i className="estimate-key" />聚焦任务估算缺口</span>}<span><i className="forecast-key" />聚焦任务预测</span><span><i className="band-key" />预测区间</span><span><i className="hard-key" />硬标准</span><span><i className="operating-key" />运营目标</span></div>
+    {!chart.selected.length ? <div className="chart-empty"><strong>请选择任务</strong><span>勾选至少一项社媒任务以显示趋势</span></div> : !hasChartData ? <div className="chart-empty"><strong>等待数据</strong><span>任一任务形成两个真实小时点后显示趋势</span></div> : <svg className="timeline-chart" viewBox={`0 0 ${chart.width} ${chart.height}`} role="img" aria-label="多任务社媒实际交付趋势">
+      {[0, .25, .5, .75, 1].map((ratio) => <line key={ratio} x1={chart.left} y1={chart.y(chart.low + (chart.high - chart.low) * ratio)} x2={chart.width - chart.right} y2={chart.y(chart.low + (chart.high - chart.low) * ratio)} className="grid-line" />)}
+      {chart.focused?.goalConfigured && chart.focused.hardGoal != null && <><line x1={chart.left} y1={chart.y(chart.focused.hardGoal)} x2={chart.width - chart.right} y2={chart.y(chart.focused.hardGoal)} className="target-line hard-target" /><text x={chart.width - chart.right} y={chart.y(chart.focused.hardGoal) - 6} textAnchor="end" className="target-text hard-text">硬标准 {number.format(chart.focused.hardGoal)}</text></>}
+      {chart.focused?.goalConfigured && chart.focused.operationalGoal != null && <><line x1={chart.left} y1={chart.y(chart.focused.operationalGoal)} x2={chart.width - chart.right} y2={chart.y(chart.focused.operationalGoal)} className="target-line operating-target" /><text x={chart.width - chart.right} y={chart.y(chart.focused.operationalGoal) - 6} textAnchor="end" className="target-text operating-text">运营目标 {number.format(chart.focused.operationalGoal)}</text></>}
       {chart.estimateBand && <polygon points={chart.estimateBand} className="estimate-band" />}
       {chart.estimateLine && <polyline points={chart.estimateLine} className="estimate-line" />}
       {chart.band && <polygon points={chart.band} className="forecast-band" />}
       {chart.forecastLine && <polyline points={chart.forecastLine} className="forecast-line" />}
       {chart.participationLine && <polyline points={chart.participationLine} className="participation-line" />}
       {chart.participationForecastLine && <polyline points={chart.participationForecastLine} className="participation-forecast-line" />}
-      {chart.actual.length >= 2 && <polyline points={chart.actualLine} className="actual-line" />}
-      {chart.actual.filter((_, index) => index % sampleEvery === 0 || index === chart.actual.length - 1).map((point) => <circle key={point.captured_at} cx={chart.x(point.captured_at)} cy={chart.y(point.value)} r="4" className="chart-point actual-point"><title>{dateTime.format(new Date(point.captured_at))} · 实际 {number.format(point.value)}</title></circle>)}
+      {chart.actualLines.map((item) => item.actual.length >= 2 && <polyline key={item.taskId} points={item.points} className="actual-line" style={{ stroke: item.color }} />)}
+      {chart.actualLines.flatMap((item) => { const sampleEvery = Math.max(1, Math.ceil(item.actual.length / 80)); return item.actual.filter((_, index) => index % sampleEvery === 0 || index === item.actual.length - 1).map((point) => <circle key={`${item.taskId}-${point.captured_at}`} cx={chart.x(point.captured_at)} cy={chart.y(point.value)} r="4" className="chart-point actual-point" style={{ fill: item.color }}><title>{item.label} · {dateTime.format(new Date(point.captured_at))} · 实际 {number.format(point.value)}</title></circle>); })}
       {chart.forecast.map((point) => <circle key={point.at} cx={chart.x(point.at)} cy={chart.y(point.p50)} r="5" className="chart-point forecast-point"><title>{dateTime.format(new Date(point.at))} · 预计 {number.format(point.p50)}</title></circle>)}
       {chart.participation.filter((_, index) => index % Math.max(1, Math.ceil(chart.participation.length / 40)) === 0 || index === chart.participation.length - 1).map((point) => <circle key={`p-${point.captured_at}`} cx={chart.x(point.captured_at)} cy={chart.y(point.value)} r="3" className="chart-point participation-point"><title>{dateTime.format(new Date(point.captured_at))} · Taskon参与 {number.format(point.value)}</title></circle>)}
-      {monitor.interventions.filter((item) => { const at = Date.parse(item.happened_at); return at >= chart.start && at <= chart.end; }).map((item) => <g key={item.id}>
-        <line x1={chart.x(item.happened_at)} y1={chart.top} x2={chart.x(item.happened_at)} y2={chart.height - chart.bottom} className="intervention-line" />
-        <circle cx={chart.x(item.happened_at)} cy={chart.top + 7} r="5" className="intervention-dot"><title>{dateTime.format(new Date(item.happened_at))} · {interventionLabel[item.kind] ?? "措施"}{item.effect?.changePercent == null ? "" : ` · 速度 ${item.effect.changePercent >= 0 ? "+" : ""}${item.effect.changePercent}%`}</title></circle>
-      </g>)}
+      {monitor.interventions.filter((item) => { const at = Date.parse(item.happened_at); return at >= chart.start && at <= chart.end; }).map((item) => <g key={item.id}><line x1={chart.x(item.happened_at)} y1={chart.top} x2={chart.x(item.happened_at)} y2={chart.height - chart.bottom} className="intervention-line" /><circle cx={chart.x(item.happened_at)} cy={chart.top + 7} r="5" className="intervention-dot"><title>{dateTime.format(new Date(item.happened_at))} · {interventionLabel[item.kind] ?? "措施"}{item.effect?.changePercent == null ? "" : ` · 速度 ${item.effect.changePercent >= 0 ? "+" : ""}${item.effect.changePercent}%`}</title></circle></g>)}
       <text x={chart.left} y={chart.height - 8} className="axis-text">{shortDate.format(new Date(chart.start))}</text>
       <text x={chart.width - chart.right} y={chart.height - 8} textAnchor="end" className="axis-text">{shortDate.format(new Date(chart.end))}</text>
-    </svg>
+    </svg>}
   </div>;
 }
 
@@ -273,7 +345,10 @@ export default function Home() {
   const [showAdd, setShowAdd] = useState(false);
   const [addUrl, setAddUrl] = useState("");
   const [addGoal, setAddGoal] = useState(10000);
-  const [preview, setPreview] = useState<Record<string, unknown> | null>(null);
+  const [preview, setPreview] = useState<MonitorPreview | null>(null);
+  const [taskGoalDrafts, setTaskGoalDrafts] = useState<Record<string, string>>({});
+  const [targetTask, setTargetTask] = useState<Task | null>(null);
+  const [targetValue, setTargetValue] = useState("");
   const [evidenceTask, setEvidenceTask] = useState<Task | null>(null);
   const [manualValue, setManualValue] = useState("");
   const [manualFile, setManualFile] = useState<File | null>(null);
@@ -332,6 +407,9 @@ export default function Home() {
   const state = visualState(selected, Boolean(stale));
   const estimatedGapCount = selected?.tasks.filter((task) => task.platform !== "taskon" && task.baselineGap.status === "estimated").length ?? 0;
   const missingGapCount = selected?.tasks.filter((task) => task.platform !== "taskon" && task.baselineGap.status === "missing").length ?? 0;
+  const targetPendingCount = selected?.tasks.filter((task) => ["x", "telegram", "discord"].includes(task.platform) && !task.goalConfigured).length ?? 0;
+  const previewSocialTasks = preview?.tasks.filter((task) => ["x", "telegram", "discord"].includes(task.platform)) ?? [];
+  const previewGoalsValid = previewSocialTasks.every((task) => Number.isInteger(Number(taskGoalDrafts[task.externalId])) && Number(taskGoalDrafts[task.externalId]) > 0);
 
   const selectMonitor = (id: string) => {
     setSelectedId(id);
@@ -383,13 +461,22 @@ export default function Home() {
     setBusy("preview");
     try {
       const response = await fetch("/api/monitors/preview", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url: addUrl }) });
-      const result = await response.json(); if (!response.ok) throw new Error(result.error || "解析失败"); setPreview(result);
+      const result = await response.json() as MonitorPreview & { error?: string };
+      if (!response.ok) throw new Error(result.error || "解析失败");
+      setPreview(result);
+      setTaskGoalDrafts(Object.fromEntries(result.tasks.filter((task) => ["x", "telegram", "discord"].includes(task.platform)).map((task) => [task.externalId, String(addGoal)])));
     } catch (reason) { setError(reason instanceof Error ? reason.message : "解析失败"); }
     finally { setBusy(""); }
   };
   const create = async () => {
-    const result = await mutate("create", "/api/monitors", { method: "POST", body: JSON.stringify({ url: addUrl, baseGoal: addGoal }) }, "监控已创建");
-    if (result) { setShowAdd(false); setPreview(null); setAddUrl(""); setSelectedId(result.id); }
+    const taskGoals = Object.fromEntries(Object.entries(taskGoalDrafts).map(([id, value]) => [id, Number(value)]));
+    const result = await mutate("create", "/api/monitors", { method: "POST", body: JSON.stringify({ url: addUrl, baseGoal: addGoal, taskGoals }) }, "监控已创建");
+    if (result) { setShowAdd(false); setPreview(null); setTaskGoalDrafts({}); setAddUrl(""); setSelectedId(result.id); }
+  };
+  const saveTarget = async () => {
+    if (!selected || !targetTask || targetValue === "") return;
+    const result = await mutate("target", `/api/monitors/${selected.id}/tasks/${encodeURIComponent(targetTask.id)}/target`, { method: "PUT", body: JSON.stringify({ hardGoal: Number(targetValue) }) }, "目标已更新");
+    if (result) { setTargetTask(null); setTargetValue(""); }
   };
   const saveGlobalPolicy = async () => {
     if (!policyDraft) return;
@@ -520,8 +607,9 @@ export default function Home() {
           const task = monitor.tasks.find((item) => item.platform === "taskon");
           const delivery = monitor.deliverySummary.primaryTask;
           const itemRisk = monitor.deliverySummary.status;
+          const displayName = campaignDisplayName(monitor.name, monitor.taskon_id);
           return <button key={monitor.id} className={`campaign-item ${monitor.id === selected.id ? "selected" : ""}`} onClick={() => selectMonitor(monitor.id)}>
-            <span className="campaign-name"><strong>{monitor.name.replace(/^Social Boost:.*-\s*/, "")}</strong><StatusPill risk={itemRisk} /></span>
+            <span className="campaign-name"><strong title={displayName}>{displayName}</strong><StatusPill risk={itemRisk} /></span>
             <span className="campaign-count"><b>{delivery ? growthText(delivery) : "—"}</b><small>/ {number.format(delivery?.hardGoal ?? monitor.base_goal)}</small></span>
             <span className="mini-progress" style={progressVars(progress(delivery?.actualGrowth ?? null, delivery?.operationalGoal ?? monitor.base_goal))}><i /></span>
             <span className="campaign-foot"><small>参与 {number.format(task?.current_value ?? 0)} · {monitor.status === "paused" ? "已暂停" : `剩 ${Math.max(0, Math.ceil((Date.parse(monitor.end_at) - clock) / 86_400_000))} 天`}</small><small>{delivery?.forecast ? `预计 ${signed(delivery.forecast.p50)}` : "等待社媒数据"}</small></span>
@@ -531,10 +619,11 @@ export default function Home() {
 
       <section className="main-column">
         <section className="hero-card">
-          <div className="hero-title"><div><h1>{selected.name.replace(/^Social Boost:.*-\s*/, "")}</h1><p>Taskon #{selected.taskon_id} · 截止 {dateTime.format(new Date(selected.end_at))} · 剩余 {daysLeft} 天</p></div>
+          <div className="hero-title"><div><h1 title={campaignDisplayName(selected.name, selected.taskon_id)}>{campaignDisplayName(selected.name, selected.taskon_id)}</h1><p>Taskon #{selected.taskon_id} · 截止 {dateTime.format(new Date(selected.end_at))} · 剩余 {daysLeft} 天</p></div>
             <div className="hero-actions"><StatusPill risk={risk} /><button className="secondary" disabled={busy === "refresh" || selected.status !== "active"} onClick={refresh}>{busy === "refresh" ? "更新中" : "立即更新"}</button>{selected.status !== "completed" && <button className="secondary" disabled={busy === "status"} onClick={changeStatus}>{busy === "status" ? "处理中" : selected.status === "paused" ? "恢复" : "暂停"}</button>}<button className="secondary" disabled={busy === "archive"} onClick={archiveSelected}>{busy === "archive" ? "处理中" : "归档活动"}</button><a href={selected.taskon_url} target="_blank" rel="noreferrer">打开任务 ↗</a></div>
           </div>
           {stale && <div className="data-warning">数据延迟 · 已超过 2 小时</div>}
+          {targetPendingCount > 0 && <div className="target-warning">目标待设置 · {targetPendingCount} 项社媒任务继续采集，但暂不参与预测和风险</div>}
           {(estimatedGapCount > 0 || missingGapCount > 0) && <div className="baseline-warning">基线缺口 · {estimatedGapCount > 0 ? `${estimatedGapCount} 项已估算` : ""}{estimatedGapCount > 0 && missingGapCount > 0 ? " · " : ""}{missingGapCount > 0 ? `${missingGapCount} 项待补数据` : ""}</div>}
           <div className="dual-progress"><div className="progress-copy"><span>{primaryDelivery?.growthMode === "estimated" ? "估算增长" : "实际增长"}{primaryDelivery ? ` · ${cleanTaskLabel(selected.tasks.find((task) => task.id === primaryDelivery.taskId) ?? taskonTask!)}` : ""}</span><strong>{primaryDelivery ? growthText(primaryDelivery) : "—"}</strong><small>{primaryDelivery?.baseline == null ? "基线缺失" : `${baselineSourceLabel[primaryDelivery.baselineSource] ?? "基线"} ${number.format(primaryDelivery.baseline)} · 当前 ${number.format(primaryDelivery.current ?? 0)}${primaryDelivery.currentAt ? ` · ${relativeTime(primaryDelivery.currentAt, clock)}更新` : ""}`}</small></div>
             <div className="progress-track-wrap"><div className="target-labels"><span>硬标准 {number.format(primaryDelivery?.hardGoal ?? selected.base_goal)}</span><span>运营目标 {number.format(primaryDelivery?.operationalGoal ?? selected.base_goal)}</span></div><div className="dual-track"><span className="hard-fill" style={{ width: `${progress(primaryDelivery?.actualGrowth ?? null, primaryDelivery?.hardGoal ?? selected.base_goal)}%` }} /><span className="operating-fill" style={{ width: `${progress(primaryDelivery?.actualGrowth ?? null, primaryDelivery?.operationalGoal ?? selected.base_goal)}%` }} /><i className="hard-marker" style={{ left: `${Math.min(100, ((primaryDelivery?.hardGoal ?? selected.base_goal) / Math.max(1, primaryDelivery?.operationalGoal ?? selected.base_goal)) * 100)}%` }} /></div><div className="progress-legend"><span><i className="hard" />硬标准</span><span><i className="operating" />运营目标</span><b>{primaryDelivery?.actualGrowth == null ? "—" : `${number.format(progress(primaryDelivery.actualGrowth, primaryDelivery.hardGoal))}%`}</b></div></div>
@@ -542,7 +631,7 @@ export default function Home() {
           <div className="metric-strip"><div><span>活动参与</span><strong>{selected.participationSummary.current == null ? "—" : number.format(selected.participationSummary.current)}</strong><small>{selected.participationSummary.forecast ? `预计 ${number.format(selected.participationSummary.forecast.p50)}` : "Taskon 参考值"}</small></div><div><span>参与转化</span><strong>{primaryDelivery?.deliveryRate == null ? "—" : `${number.format(primaryDelivery.deliveryRate * 100)}%`}</strong><small>{primaryDelivery?.deliveryRate != null && primaryDelivery.deliveryRate < .55 ? "实际增长偏低" : primaryDelivery?.deliveryRate != null && primaryDelivery.deliveryRate > 1.2 ? "存在任务外增长" : "增长 / 参与"}</small></div><div><span>目标缺口</span><strong>{gapText(primaryDelivery)}</strong><small>距硬标准</small></div><div><span>预计结果</span><strong>{summaryForecast ? `${signed(summaryForecast.p10)}～${signed(summaryForecast.p90)}` : "等待数据"}</strong><small>{summaryForecast ? `中位 ${signed(summaryForecast.p50)}` : "—"}</small></div><div><span>日增 / 所需</span><strong>{summaryForecast ? `${summaryForecast.rate_24h == null ? "—" : number.format(summaryForecast.rate_24h * 24)} / ${summaryForecast.required_hard_rate == null ? "—" : number.format(summaryForecast.required_hard_rate * 24)}` : "—"}</strong><small>人 / 天</small></div></div>
         </section>
 
-        <section className="section-card chart-card"><div className="section-heading"><h2>交付趋势</h2><span>{selected.timeline.label ? `${selected.timeline.platform?.toUpperCase()} · ${selected.timeline.label}` : "等待社媒数据"} · {selected.timeline.actual.length} 个真实点</span></div><TimelineChart monitor={selected} /></section>
+        <section className="section-card chart-card"><div className="section-heading"><h2>交付趋势</h2><span>{selected.timeline.series.length} 项社媒任务 · {selected.timeline.series.reduce((sum, item) => sum + item.actual.length, 0)} 个真实点</span></div><TimelineChart key={selected.id} monitor={selected} /></section>
 
         <section className="section-card"><div className="section-heading"><h2>任务数据</h2><span>X 130% · TG/DC 120%</span></div><div className="task-table"><div className="task-row table-head"><span>任务</span><span>当前 / 基线</span><span>硬标准</span><span>运营目标</span><span>趋势</span><span>证据</span></div>
           {selected.tasks.map((task) => {
@@ -551,6 +640,8 @@ export default function Home() {
             const latestEvidence = taskEvidence[0];
             const availableEvidence = taskEvidence.find((item) => item.object_key);
             const progressValue = task.actualGrowth;
+            const socialTask = ["x", "telegram", "discord"].includes(task.platform);
+            const hasTarget = socialTask && task.goalConfigured;
             const baselineCopy = task.baselineSource === "manual" && task.baselineOverride
               ? `人工基线 ${number.format(task.baselineOverride.value)} · 当前 ${number.format(task.current_value ?? 0)}`
               : task.baselineGap.status === "estimated" && task.baselineEstimate
@@ -558,11 +649,11 @@ export default function Home() {
               : task.baselineGap.status === "missing"
                 ? `基线缺失 · ${number.format(task.baselineGap.hours)}h`
                 : `基线 ${task.baseline_value == null ? "—" : number.format(task.baseline_value)} · ${task.precision === "approximate" ? "近似" : task.precision === "manual" ? "人工" : "公开"}`;
-            return <div className="task-row" key={task.id}><span className="task-name"><i className={`platform ${task.platform}`}>{platformLabel[task.platform] ?? "?"}</i><b title={cleanTaskLabel(task)}>{cleanTaskLabel(task)}</b>{Boolean(task.strict_new) && <em>严格新增</em>}</span><span><strong>{progressValue == null ? "待采集" : growthText(task)}</strong><small>{baselineCopy}</small><small>{task.current_at ? `${task.currentDataStatus === "delayed" ? "数据延迟 · " : ""}${relativeTime(task.current_at, clock)}更新` : "等待当前数据"}</small></span><span><strong>{number.format(task.hard_goal)}</strong><small>100%</small></span><span><strong>{number.format(task.operational_goal)}</strong><small>{number.format(task.operational_goal / Math.max(1, task.hard_goal) * 100)}%</small></span><span className="forecast-cell"><Sparkline task={task} />{task.forecast ? <small>预计 {signed(task.forecast.p50)} · <b className={task.forecast.status}>{riskLabel[task.forecast.status]}</b></small> : <small>等待数据</small>}</span><span className="evidence-cell"><span className="evidence-actions"><button onClick={() => void openBaselineEditor(task)}>改基线</button>{availableEvidence && <a href={`/api/evidence/${availableEvidence.id}`} target="_blank">查看</a>}{latestEvidence?.extraction?.status === "review" && <button onClick={() => void confirmExtraction(latestEvidence)}>确认 {number.format(latestEvidence.extraction.extracted_value ?? 0)}</button>}<button onClick={() => { setEvidenceTask(task); setManualValue(task.current_value == null ? "" : String(task.current_value)); setManualFile(null); }}>补证</button></span><small>{latestEvidence?.extraction?.status === "review" ? "AI 待确认" : evidenceLabel[latestEvidence?.status ?? ""] ?? "暂无基线截图"}</small></span></div>;
+            return <div className={`task-row ${socialTask && !hasTarget ? "target-pending-row" : ""}`} key={task.id}><span className="task-name"><i className={`platform ${task.platform}`}>{platformLabel[task.platform] ?? "?"}</i><b title={cleanTaskLabel(task)}>{cleanTaskLabel(task)}</b>{Boolean(task.strict_new) && <em>严格新增</em>}</span><span><strong>{progressValue == null ? "待采集" : growthText(task)}</strong><small>{baselineCopy}</small><small>{task.current_at ? `${task.currentDataStatus === "delayed" ? "数据延迟 · " : ""}${relativeTime(task.current_at, clock)}更新` : "等待当前数据"}</small></span><span className="target-cell"><strong>{hasTarget ? number.format(task.hard_goal) : socialTask ? "待设置" : "—"}</strong>{socialTask && ["active", "paused"].includes(selected.status) && <button onClick={() => { setTargetTask(task); setTargetValue(hasTarget ? String(task.hard_goal) : ""); }}>{hasTarget ? "修改" : "设置目标"}</button>}<small>{hasTarget ? "100%" : socialTask ? "不参与风险" : "不适用"}</small></span><span><strong>{hasTarget ? number.format(task.operational_goal) : "—"}</strong><small>{hasTarget ? `${number.format(task.operational_goal / Math.max(1, task.hard_goal) * 100)}%` : "设置后自动计算"}</small></span><span className="forecast-cell"><Sparkline task={task} />{!hasTarget && socialTask ? <small>等待设置目标</small> : task.forecast ? <small>预计 {signed(task.forecast.p50)} · <b className={task.forecast.status}>{riskLabel[task.forecast.status]}</b></small> : <small>等待数据</small>}</span><span className="evidence-cell"><span className="evidence-actions"><button onClick={() => void openBaselineEditor(task)}>改基线</button>{availableEvidence && <a href={`/api/evidence/${availableEvidence.id}`} target="_blank">查看</a>}{latestEvidence?.extraction?.status === "review" && <button onClick={() => void confirmExtraction(latestEvidence)}>确认 {number.format(latestEvidence.extraction.extracted_value ?? 0)}</button>}<button onClick={() => { setEvidenceTask(task); setManualValue(task.current_value == null ? "" : String(task.current_value)); setManualFile(null); }}>补证</button></span><small>{latestEvidence?.extraction?.status === "review" ? "AI 待确认" : evidenceLabel[latestEvidence?.status ?? ""] ?? "暂无基线截图"}</small></span></div>;
           })}</div>{selected.retiredTasks.length > 0 && <details className="retired-tasks"><summary>已移除任务 {selected.retiredTasks.length}</summary><div>{selected.retiredTasks.map((task) => <span key={task.id}><b>{cleanTaskLabel(task)}</b><small>{task.removed_at ? `${dateTime.format(new Date(task.removed_at))}移除` : "已移除"} · 不参与当前监控</small></span>)}</div></details>}</section>
       </section>
 
-      <aside className="decision-column"><section className="decision-card"><div className="section-heading compact"><h2>缺口与建议</h2></div><div className={`decision-callout ${risk}`}><StatusPill risk={risk} /><strong>{risk === "data_missing" ? "缺少社媒基线或当前值" : risk === "red" ? `硬标准还差 ${gapText(primaryDelivery)}` : risk === "yellow" ? `运营目标还差 ${gapText(primaryDelivery, "operational")}` : "预计达成运营目标"}</strong></div><div className="decision-grid"><div><span>剩余时间</span><strong>{daysLeft} 天</strong></div><div><span>建议延期</span><strong>{summaryForecast?.details.extensionDays == null ? "—" : `${summaryForecast.details.extensionDays} 天`}</strong></div><div><span>达标概率</span><strong>{summaryForecast?.probability == null ? "—" : `${summaryForecast.probability}%`}</strong></div><div><span>预算参考</span><strong>{summaryForecast && data.learning.averageCpa != null ? `$${number.format((summaryForecast.details.hardGap ?? 0) * data.learning.averageCpa)}` : "—"}</strong></div></div><div className="alert-list"><h3>预警</h3>{selected.alerts.length ? selected.alerts.slice(0, 4).map((alert) => <div className={`alert-item ${alert.severity}`} key={alert.id}><i /><span>{alert.message}</span></div>) : <p className="empty-copy">暂无预警</p>}</div></section>
+      <aside className="decision-column"><section className="decision-card"><div className="section-heading compact"><h2>缺口与建议</h2></div><div className={`decision-callout ${risk}`}><StatusPill risk={risk} /><strong>{risk === "data_missing" ? targetPendingCount > 0 && !primaryDelivery ? `${targetPendingCount} 项任务待设置目标` : "缺少社媒基线或当前值" : risk === "red" ? `硬标准还差 ${gapText(primaryDelivery)}` : risk === "yellow" ? `运营目标还差 ${gapText(primaryDelivery, "operational")}` : "预计达成运营目标"}</strong></div><div className="decision-grid"><div><span>剩余时间</span><strong>{daysLeft} 天</strong></div><div><span>建议延期</span><strong>{summaryForecast?.details.extensionDays == null ? "—" : `${summaryForecast.details.extensionDays} 天`}</strong></div><div><span>达标概率</span><strong>{summaryForecast?.probability == null ? "—" : `${summaryForecast.probability}%`}</strong></div><div><span>预算参考</span><strong>{summaryForecast && data.learning.averageCpa != null ? `$${number.format((summaryForecast.details.hardGap ?? 0) * data.learning.averageCpa)}` : "—"}</strong></div></div><div className="alert-list"><h3>预警</h3>{selected.alerts.length ? selected.alerts.slice(0, 4).map((alert) => <div className={`alert-item ${alert.severity}`} key={alert.id}><i /><span>{alert.message}</span></div>) : <p className="empty-copy">暂无预警</p>}</div></section>
 
         <details className="decision-card intervention-card"><summary><span>记录措施</span><b>{selected.interventions.length}</b></summary><div className="intervention-form"><label>类型<select value={intervention.kind} onChange={(event) => setIntervention({ ...intervention, kind: event.target.value })}><option value="extend">延期</option><option value="budget">追加预算</option><option value="external">外部增长</option><option value="threshold">调整门槛</option><option value="boost">Boost</option></select></label><label>时间<input type="datetime-local" value={intervention.happenedAt} onChange={(event) => setIntervention({ ...intervention, happenedAt: event.target.value })} /></label><div className="split-fields"><label>修改前<input value={intervention.before} onChange={(event) => setIntervention({ ...intervention, before: event.target.value })} placeholder="原值" /></label><label>修改后<input value={intervention.after} onChange={(event) => setIntervention({ ...intervention, after: event.target.value })} placeholder="新值" /></label></div><label>成本（USD）<input inputMode="decimal" value={intervention.costUsd} onChange={(event) => setIntervention({ ...intervention, costUsd: event.target.value })} placeholder="可选" /></label><label>备注<textarea value={intervention.notes} onChange={(event) => setIntervention({ ...intervention, notes: event.target.value })} /></label><button className="primary full" disabled={busy === "intervention"} onClick={saveIntervention}>{busy === "intervention" ? "保存中" : "保存措施"}</button></div>{selected.interventions.length > 0 && <div className="intervention-list">{selected.interventions.slice(0, 3).map((item) => <div key={item.id}><strong>{interventionLabel[item.kind] ?? "措施"}</strong><span>{dateTime.format(new Date(item.happened_at))}</span><small>{item.effect?.changePercent == null ? "效果采集中" : `日增 ${item.effect.changePercent >= 0 ? "+" : ""}${item.effect.changePercent}%`}</small></div>)}</div>}</details>
 
@@ -587,7 +678,7 @@ export default function Home() {
             return <div key={item.id} className={`queue-row ${draggingId === item.id ? "dragging" : ""}`} onDragOver={(event) => canDrag && event.preventDefault()} onDrop={() => { if (canDrag) void reorderQueue(item.id); }}>
               <span className={`drag-handle ${canDrag ? "" : "disabled"}`} draggable={canDrag} onDragStart={() => setDraggingId(item.id)} onDragEnd={() => setDraggingId(null)} aria-label="拖动排序">⋮⋮</span>
               <span className={`platform ${item.platform}`}>{platformLabel[item.platform] ?? "?"}</span>
-              <span className="queue-task"><strong title={item.task_label ?? ""}>{(item.task_label ?? "社媒任务").replace(/^(?:Taskon|X|Telegram|Discord)\s*[·\-:]\s*/i, "")}</strong><small>{(item.monitor_name ?? `Taskon #${item.taskon_id ?? "—"}`).replace(/^Social Boost:.*-\s*/, "")}</small></span>
+              <span className="queue-task"><strong title={item.task_label ?? ""}>{(item.task_label ?? "社媒任务").replace(/^(?:Taskon|X|Telegram|Discord)\s*[·\-:]\s*/i, "")}</strong><small title={campaignDisplayName(item.monitor_name, item.taskon_id)}>{campaignDisplayName(item.monitor_name, item.taskon_id)}</small></span>
               <span className="queue-meta"><b className={`queue-status ${item.status}`}>{evidenceLabel[item.status] ?? item.status}</b><small>{item.status === "processing" ? "已占用并发位" : `队列 ${item.position ?? "—"} · 尝试 ${item.attempt_count}/3`}</small></span>
               <span className="queue-eta"><strong>{eta}</strong><small>{item.next_attempt_at ? `最早重试 ${dateTime.format(new Date(item.next_attempt_at))}` : `排队 ${relativeTime(item.queued_at ?? item.captured_at, clock)}`}</small></span>
               <span className="queue-actions">
@@ -602,7 +693,7 @@ export default function Home() {
           })}
         </div>
       </section>
-      <section className="queue-panel completed-panel"><div className="queue-panel-head"><div><h2>最近完成</h2><span>累计 {data.screenshots.summary.completed}</span></div></div><div className="completed-list">{data.screenshots.completed.slice(0, 12).map((item) => <div key={item.id}><span className={`platform ${item.platform}`}>{platformLabel[item.platform] ?? "?"}</span><span><strong>{item.task_label ?? "社媒任务"}</strong><small>{item.monitor_name ?? "活动"}</small></span><time>{dateTime.format(new Date(item.completed_at ?? item.captured_at))}</time><a href={`/api/evidence/${item.id}`} target="_blank">查看</a></div>)}</div></section>
+      <section className="queue-panel completed-panel"><div className="queue-panel-head"><div><h2>最近完成</h2><span>累计 {data.screenshots.summary.completed}</span></div></div><div className="completed-list">{data.screenshots.completed.slice(0, 12).map((item) => <div key={item.id}><span className={`platform ${item.platform}`}>{platformLabel[item.platform] ?? "?"}</span><span><strong>{item.task_label ?? "社媒任务"}</strong><small title={campaignDisplayName(item.monitor_name, item.taskon_id)}>{campaignDisplayName(item.monitor_name, item.taskon_id)}</small></span><time>{dateTime.format(new Date(item.completed_at ?? item.captured_at))}</time><a href={`/api/evidence/${item.id}`} target="_blank">查看</a></div>)}</div></section>
     </main>}
 
     {view === "archives" && data && <main className="single-view archive-view">
@@ -610,16 +701,19 @@ export default function Home() {
       <div className="archive-stats"><div><span>云端备份</span><strong>{data.archives.find((item) => item.scope === "all" && item.status === "ready")?.generated_at ? dateTime.format(new Date(data.archives.find((item) => item.scope === "all" && item.status === "ready")!.generated_at!)) : "尚未生成"}</strong></div><div><span>本地下载</span><strong>{data.archives.find((item) => item.downloaded_at)?.downloaded_at ? dateTime.format(new Date(data.archives.find((item) => item.downloaded_at)!.downloaded_at!)) : "尚未下载"}</strong></div><div><span>已归档活动</span><strong>{data.archivedMonitors.length}</strong></div></div>
       <section className="archive-panel"><div className="archive-panel-head"><h2>活动归档</h2><span>归档停止采集，历史数据保留</span></div>{data.archivedMonitors.length === 0 ? <div className="queue-empty">暂无归档活动</div> : <div className="archive-list">{data.archivedMonitors.map((monitor) => {
         const archive = data.archives.find((item) => item.monitor_id === monitor.id && item.status === "ready");
-        return <div className="archive-monitor" key={monitor.id}><span><strong>{monitor.name.replace(/^Social Boost:.*-\s*/, "")}</strong><small>{monitor.status === "completed" ? "已结束" : "已归档"} · 参与 {number.format(monitor.participationSummary.current ?? 0)}</small></span><span><strong>{monitor.deliverySummary.primaryTask ? `${monitor.deliverySummary.primaryTask.growthMode === "estimated" ? "估算" : "实际"} ${growthText(monitor.deliverySummary.primaryTask)}` : "交付数据缺失"}</strong><small>{monitor.deliverySummary.taskCount} 项社媒任务</small></span><span className="archive-actions">{archive && <button onClick={() => void downloadArchive(archive)}>{archive.downloaded_at ? "重新下载" : "下载存档"}</button>}<button disabled={busy === `archive-create-${monitor.id}`} onClick={() => void createArchive(monitor.id)}>{busy === `archive-create-${monitor.id}` ? "生成中" : "生成存档"}</button><button onClick={() => void restoreMonitor(monitor)}>恢复</button><button className="danger" onClick={() => { setDeleteTarget(monitor); setDeleteConfirmation(""); }}>永久删除</button></span></div>;
+        const displayName = campaignDisplayName(monitor.name, monitor.taskon_id);
+        return <div className="archive-monitor" key={monitor.id}><span><strong title={displayName}>{displayName}</strong><small>{monitor.status === "completed" ? "已结束" : "已归档"} · 参与 {number.format(monitor.participationSummary.current ?? 0)}</small></span><span><strong>{monitor.deliverySummary.primaryTask ? `${monitor.deliverySummary.primaryTask.growthMode === "estimated" ? "估算" : "实际"} ${growthText(monitor.deliverySummary.primaryTask)}` : "交付数据缺失"}</strong><small>{monitor.deliverySummary.taskCount} 项社媒任务</small></span><span className="archive-actions">{archive && <button onClick={() => void downloadArchive(archive)}>{archive.downloaded_at ? "重新下载" : "下载存档"}</button>}<button disabled={busy === `archive-create-${monitor.id}`} onClick={() => void createArchive(monitor.id)}>{busy === `archive-create-${monitor.id}` ? "生成中" : "生成存档"}</button><button onClick={() => void restoreMonitor(monitor)}>恢复</button><button className="danger" onClick={() => { setDeleteTarget(monitor); setDeleteConfirmation(""); }}>永久删除</button></span></div>;
       })}</div>}</section>
       <section className="archive-panel"><div className="archive-panel-head"><h2>备份文件</h2><span>Excel、社媒证据、清单和校验值</span></div><div className="archive-files">{data.archives.length === 0 ? <div className="queue-empty">尚未生成存档</div> : data.archives.slice(0, 30).map((archive) => <div key={archive.id}><span><strong>{archive.file_name}</strong><small>{archive.scope === "all" ? "全部活动" : archive.monitor_name ?? "活动存档"} · 数据截至 {dateTime.format(new Date(archive.data_cutoff_at))}</small></span><span><strong>{fileSize(archive.size_bytes)}</strong><small>{archive.status === "ready" ? archive.downloaded_at ? `已下载 ${dateTime.format(new Date(archive.downloaded_at))}` : "云端已备份" : archive.status === "failed" ? "生成失败" : "生成中"}</small></span>{archive.status === "ready" ? <button disabled={busy === `archive-download-${archive.id}`} onClick={() => void downloadArchive(archive)}>{busy === `archive-download-${archive.id}` ? "下载中" : "下载"}</button> : <span />}</div>)}</div></section>
     </main>}
 
     {view === "learning" && data && <main className="single-view"><div className="page-heading"><h1>模型</h1><span className="model-badge">robust-decay-v1</span></div><div className="learning-stats"><div><span>历史样本</span><strong>{data.learning.historicalSamples}</strong></div><div><span>完整曲线</span><strong>{data.learning.completeCurves}</strong></div><div><span>升级门槛</span><strong>{data.learning.upgradeThreshold}</strong></div><div><span>最近检查</span><strong>{data.learning.lastRun ? relativeTime(String(data.learning.lastRun.started_at ?? ""), clock) : "—"}</strong></div></div><div className="model-grid"><section className="policy-card"><h2>训练状态</h2><dl><div><dt>当前模型</dt><dd>实时速度＋相似样本</dd></div><div><dt>完整样本</dt><dd>{data.learning.completeCampaigns} / {data.learning.upgradeThreshold}</dd></div><div><dt>升级条件</dt><dd>样本外误差改善 ≥10%</dd></div><div><dt>验证结果</dt><dd>{data.learning.model?.validation_error == null ? "样本积累中" : String(data.learning.model.validation_error)}</dd></div></dl></section><section className="policy-card"><h2>数据质量</h2><dl><div><dt>Taskon</dt><dd>精确</dd></div><div><dt>X / TG</dt><dd>公开值或人工值</dd></div><div><dt>Discord</dt><dd>近似值</dd></div><div><dt>基线缺口</dt><dd>P10–P90 估算</dd></div></dl></section></div></main>}
 
-    {view === "settings" && data && policyDraft && <main className="single-view settings-view"><div className="page-heading"><h1>目标</h1><span className="model-badge">v{data.settings.targetPolicy.version}</span></div><section className="policy-card"><div className="policy-title"><h2>全局策略</h2><span>硬标准 100%</span></div><div className="policy-grid"><label><span>X目标</span><div><input type="number" min="1" max="3" step="0.05" value={policyDraft.xTargetRate} onChange={(event) => setPolicyDraft({ ...policyDraft, xTargetRate: Number(event.target.value) })} /><b>×</b></div></label><label><span>TG目标</span><div><input type="number" min="1" max="3" step="0.05" value={policyDraft.telegramTargetRate} onChange={(event) => setPolicyDraft({ ...policyDraft, telegramTargetRate: Number(event.target.value) })} /><b>×</b></div></label><label><span>DC目标</span><div><input type="number" min="1" max="3" step="0.05" value={policyDraft.discordTargetRate} onChange={(event) => setPolicyDraft({ ...policyDraft, discordTargetRate: Number(event.target.value) })} /><b>×</b></div></label><label><span>X留存</span><div><input type="number" min="0.1" max="1.5" step="0.05" value={policyDraft.xRetentionRate} onChange={(event) => setPolicyDraft({ ...policyDraft, xRetentionRate: Number(event.target.value) })} /><b>×</b></div></label><label><span>TG留存</span><div><input type="number" min="0.1" max="1.5" step="0.05" value={policyDraft.telegramRetentionRate} onChange={(event) => setPolicyDraft({ ...policyDraft, telegramRetentionRate: Number(event.target.value) })} /><b>×</b></div></label><label><span>DC留存</span><div><input type="number" min="0.1" max="1.5" step="0.05" value={policyDraft.discordRetentionRate} onChange={(event) => setPolicyDraft({ ...policyDraft, discordRetentionRate: Number(event.target.value) })} /><b>×</b></div></label></div><button className="primary" disabled={busy === "policy"} onClick={saveGlobalPolicy}>{busy === "policy" ? "保存中" : "保存策略"}</button></section><section className="policy-card"><div className="policy-title"><h2>活动覆盖</h2><span>独立于全局策略</span></div><div className="override-row"><select value={selectedId} onChange={(event) => selectMonitor(event.target.value)}>{data.monitors.map((monitor) => <option key={monitor.id} value={monitor.id}>{monitor.name.replace(/^Social Boost:.*-\s*/, "")}</option>)}</select>{campaignPolicyDraft && <div className="override-inputs"><label>X目标<input type="number" min="1" max="3" step="0.05" value={campaignPolicyDraft.xTargetRate} onChange={(event) => setCampaignPolicyDraft({ ...campaignPolicyDraft, xTargetRate: Number(event.target.value) })} /></label><label>TG目标<input type="number" min="1" max="3" step="0.05" value={campaignPolicyDraft.telegramTargetRate} onChange={(event) => setCampaignPolicyDraft({ ...campaignPolicyDraft, telegramTargetRate: Number(event.target.value) })} /></label><label>DC目标<input type="number" min="1" max="3" step="0.05" value={campaignPolicyDraft.discordTargetRate} onChange={(event) => setCampaignPolicyDraft({ ...campaignPolicyDraft, discordTargetRate: Number(event.target.value) })} /></label><label>X留存<input type="number" min=".1" max="1.5" step=".05" value={campaignPolicyDraft.xRetentionRate} onChange={(event) => setCampaignPolicyDraft({ ...campaignPolicyDraft, xRetentionRate: Number(event.target.value) })} /></label><label>TG留存<input type="number" min=".1" max="1.5" step=".05" value={campaignPolicyDraft.telegramRetentionRate} onChange={(event) => setCampaignPolicyDraft({ ...campaignPolicyDraft, telegramRetentionRate: Number(event.target.value) })} /></label><label>DC留存<input type="number" min=".1" max="1.5" step=".05" value={campaignPolicyDraft.discordRetentionRate} onChange={(event) => setCampaignPolicyDraft({ ...campaignPolicyDraft, discordRetentionRate: Number(event.target.value) })} /></label></div>}<button className="secondary" disabled={busy === "campaign-policy"} onClick={saveCampaignPolicy}>{busy === "campaign-policy" ? "保存中" : "保存覆盖"}</button></div></section></main>}
+    {view === "settings" && data && policyDraft && <main className="single-view settings-view"><div className="page-heading"><h1>目标</h1><span className="model-badge">v{data.settings.targetPolicy.version}</span></div><section className="policy-card"><div className="policy-title"><h2>全局策略</h2><span>硬标准 100%</span></div><div className="policy-grid"><label><span>X目标</span><div><input type="number" min="1" max="3" step="0.05" value={policyDraft.xTargetRate} onChange={(event) => setPolicyDraft({ ...policyDraft, xTargetRate: Number(event.target.value) })} /><b>×</b></div></label><label><span>TG目标</span><div><input type="number" min="1" max="3" step="0.05" value={policyDraft.telegramTargetRate} onChange={(event) => setPolicyDraft({ ...policyDraft, telegramTargetRate: Number(event.target.value) })} /><b>×</b></div></label><label><span>DC目标</span><div><input type="number" min="1" max="3" step="0.05" value={policyDraft.discordTargetRate} onChange={(event) => setPolicyDraft({ ...policyDraft, discordTargetRate: Number(event.target.value) })} /><b>×</b></div></label><label><span>X留存</span><div><input type="number" min="0.1" max="1.5" step="0.05" value={policyDraft.xRetentionRate} onChange={(event) => setPolicyDraft({ ...policyDraft, xRetentionRate: Number(event.target.value) })} /><b>×</b></div></label><label><span>TG留存</span><div><input type="number" min="0.1" max="1.5" step="0.05" value={policyDraft.telegramRetentionRate} onChange={(event) => setPolicyDraft({ ...policyDraft, telegramRetentionRate: Number(event.target.value) })} /><b>×</b></div></label><label><span>DC留存</span><div><input type="number" min="0.1" max="1.5" step="0.05" value={policyDraft.discordRetentionRate} onChange={(event) => setPolicyDraft({ ...policyDraft, discordRetentionRate: Number(event.target.value) })} /><b>×</b></div></label></div><button className="primary" disabled={busy === "policy"} onClick={saveGlobalPolicy}>{busy === "policy" ? "保存中" : "保存策略"}</button></section><section className="policy-card"><div className="policy-title"><h2>活动覆盖</h2><span>独立于全局策略</span></div><div className="override-row"><select value={selectedId} onChange={(event) => selectMonitor(event.target.value)}>{data.monitors.map((monitor) => <option key={monitor.id} value={monitor.id} title={campaignDisplayName(monitor.name, monitor.taskon_id)}>{campaignDisplayName(monitor.name, monitor.taskon_id)}</option>)}</select>{campaignPolicyDraft && <div className="override-inputs"><label>X目标<input type="number" min="1" max="3" step="0.05" value={campaignPolicyDraft.xTargetRate} onChange={(event) => setCampaignPolicyDraft({ ...campaignPolicyDraft, xTargetRate: Number(event.target.value) })} /></label><label>TG目标<input type="number" min="1" max="3" step="0.05" value={campaignPolicyDraft.telegramTargetRate} onChange={(event) => setCampaignPolicyDraft({ ...campaignPolicyDraft, telegramTargetRate: Number(event.target.value) })} /></label><label>DC目标<input type="number" min="1" max="3" step="0.05" value={campaignPolicyDraft.discordTargetRate} onChange={(event) => setCampaignPolicyDraft({ ...campaignPolicyDraft, discordTargetRate: Number(event.target.value) })} /></label><label>X留存<input type="number" min=".1" max="1.5" step=".05" value={campaignPolicyDraft.xRetentionRate} onChange={(event) => setCampaignPolicyDraft({ ...campaignPolicyDraft, xRetentionRate: Number(event.target.value) })} /></label><label>TG留存<input type="number" min=".1" max="1.5" step=".05" value={campaignPolicyDraft.telegramRetentionRate} onChange={(event) => setCampaignPolicyDraft({ ...campaignPolicyDraft, telegramRetentionRate: Number(event.target.value) })} /></label><label>DC留存<input type="number" min=".1" max="1.5" step=".05" value={campaignPolicyDraft.discordRetentionRate} onChange={(event) => setCampaignPolicyDraft({ ...campaignPolicyDraft, discordRetentionRate: Number(event.target.value) })} /></label></div>}<button className="secondary" disabled={busy === "campaign-policy"} onClick={saveCampaignPolicy}>{busy === "campaign-policy" ? "保存中" : "保存覆盖"}</button></div></section></main>}
 
-    {showAdd && <div className="modal-backdrop" onMouseDown={() => setShowAdd(false)}><section className="modal" onMouseDown={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setShowAdd(false)}>×</button><h2>添加监控</h2><label>Taskon 链接<input value={addUrl} onChange={(event) => { setAddUrl(event.target.value); setPreview(null); }} placeholder="https://taskon.xyz/quest/..." /></label><button className="secondary full" disabled={!addUrl || busy === "preview"} onClick={previewLink}>{busy === "preview" ? "解析中" : "解析任务"}</button>{preview && <div className="preview-box"><strong>{String(preview.name)}</strong><span>{Array.isArray(preview.tasks) ? preview.tasks.length : 0} 个任务 · 截止 {dateTime.format(new Date(String(preview.endAt)))}</span><label>基础目标<input type="number" min="1" value={addGoal} onChange={(event) => setAddGoal(Number(event.target.value))} /></label><button className="primary full" disabled={busy === "create"} onClick={create}>{busy === "create" ? "创建中" : "开始监控"}</button></div>}</section></div>}
+    {showAdd && <div className="modal-backdrop" onMouseDown={() => setShowAdd(false)}><section className="modal add-monitor-modal" onMouseDown={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setShowAdd(false)}>×</button><h2>添加监控</h2><label>Taskon 链接<input value={addUrl} onChange={(event) => { setAddUrl(event.target.value); setPreview(null); setTaskGoalDrafts({}); }} placeholder="https://taskon.xyz/quest/..." /></label><button className="secondary full" disabled={!addUrl || busy === "preview"} onClick={previewLink}>{busy === "preview" ? "解析中" : "解析任务"}</button>{preview && <div className="preview-box"><strong title={campaignDisplayName(preview.name, preview.taskonId)}>{campaignDisplayName(preview.name, preview.taskonId)}</strong><span>{preview.tasks.length} 个任务 · 截止 {dateTime.format(new Date(preview.endAt))}</span><div className="goal-fill-row"><label>批量默认目标<input type="number" min="1" step="1" value={addGoal} onChange={(event) => setAddGoal(Number(event.target.value))} /></label><button className="secondary" onClick={() => setTaskGoalDrafts(Object.fromEntries(previewSocialTasks.map((task) => [task.externalId, String(addGoal)])))}>应用到全部</button></div><div className="preview-task-goals">{previewSocialTasks.map((task) => <label key={task.externalId}><span><i className={`platform ${task.platform}`}>{platformLabel[task.platform] ?? "?"}</i><b>{task.label.replace(/^(?:Taskon|X|Telegram|Discord)\s*[·\-:]\s*/i, "")}</b>{!task.required && <em>可选</em>}</span><input type="number" min="1" step="1" value={taskGoalDrafts[task.externalId] ?? ""} onChange={(event) => setTaskGoalDrafts({ ...taskGoalDrafts, [task.externalId]: event.target.value })} aria-label={`${task.label}硬目标`} /></label>)}</div><button className="primary full" disabled={busy === "create" || !previewGoalsValid} onClick={create}>{busy === "create" ? "创建中" : "开始监控"}</button></div>}</section></div>}
+
+    {targetTask && selected && <div className="modal-backdrop" onMouseDown={() => setTargetTask(null)}><section className="modal small target-modal" onMouseDown={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setTargetTask(null)}>×</button><h2>{targetTask.goalConfigured ? "修改任务目标" : "设置任务目标"}</h2><span className="modal-context">{platformLabel[targetTask.platform]} · {cleanTaskLabel(targetTask)}</span><div className="target-preview"><span>当前硬目标<strong>{targetTask.goalConfigured ? number.format(targetTask.hard_goal) : "未设置"}</strong></span><i>→</i><span>新运营目标<strong>{targetValue && Number(targetValue) > 0 ? number.format(Math.round(Number(targetValue) * policyTargetRate(targetTask.platform, selected.policy))) : "—"}</strong></span></div><label>硬目标<input type="number" min="1" step="1" value={targetValue} onChange={(event) => setTargetValue(event.target.value)} autoFocus /></label><small className="target-policy-copy">运营目标按当前活动策略自动计算：{number.format(policyTargetRate(targetTask.platform, selected.policy) * 100)}%</small><button className="primary full" disabled={!Number.isInteger(Number(targetValue)) || Number(targetValue) <= 0 || busy === "target"} onClick={saveTarget}>{busy === "target" ? "保存中" : "保存并重新计算"}</button></section></div>}
 
     {baselineTask && selected && <div className="modal-backdrop" onMouseDown={() => setBaselineTask(null)}><section className="modal baseline-modal" onMouseDown={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setBaselineTask(null)}>×</button><h2>修改开始基线</h2><span className="modal-context">{platformLabel[baselineTask.platform]} · {cleanTaskLabel(baselineTask)}</span><div className="baseline-current"><span>当前社媒值</span><strong>{baselineTask.current_value == null ? "—" : number.format(baselineTask.current_value)}</strong><small>{baselineTask.current_at ? `${dateTime.format(new Date(baselineTask.current_at))} 更新` : "等待数据"}</small></div><label>活动开始人数<input type="number" min="0" value={baselineValue} onChange={(event) => setBaselineValue(event.target.value)} /></label><label>数据对应时间<input type="datetime-local" value={baselineEffectiveAt} onChange={(event) => setBaselineEffectiveAt(event.target.value)} /></label><label>修改原因<textarea value={baselineReason} onChange={(event) => setBaselineReason(event.target.value)} placeholder="可选" /></label><label>基线截图<input type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => setBaselineFile(event.target.files?.[0] ?? null)} /></label><button className="primary full" disabled={baselineValue === "" || !baselineEffectiveAt || busy === "baseline"} onClick={saveBaseline}>{busy === "baseline" ? "保存中" : "保存基线"}</button><div className="baseline-history"><h3>修改记录</h3>{baselineHistoryData == null ? <small>加载中</small> : baselineHistoryData.overrides.length === 0 ? <small>暂无人工修改</small> : baselineHistoryData.overrides.map((item) => <div key={item.id}><span><strong>{number.format(item.value)}</strong><small>{dateTime.format(new Date(item.created_at))} · {item.source === "restored" ? "恢复版本" : "人工填写"}{item.reason ? ` · ${item.reason}` : ""}</small></span>{item.active ? <b>当前</b> : <button disabled={busy === `baseline-restore-${item.id}`} onClick={() => void restoreBaseline(item)}>恢复</button>}</div>)}</div></section></div>}
 

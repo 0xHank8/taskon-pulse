@@ -40,6 +40,7 @@ export const monitorTasks = sqliteTable("monitor_tasks", {
   strictNew: integer("strict_new", { mode: "boolean" }).notNull().default(false),
   hardGoal: integer("hard_goal").notNull(),
   operationalGoal: integer("operational_goal").notNull(),
+  goalConfiguredAt: text("goal_configured_at"),
   baselineValue: integer("baseline_value"),
   baselineAt: text("baseline_at"),
   currentValue: integer("current_value"),
