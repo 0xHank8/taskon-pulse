@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { campaignDisplayName } from "../lib/monitoring/names.mjs";
+import { targetProgressSegments } from "../lib/monitoring/progress.mjs";
 
 type Risk = "red" | "yellow" | "green" | "data_missing";
 type TimelinePoint = { captured_at: string; value: number; precision?: string; source?: string };
@@ -399,6 +400,11 @@ export default function Home() {
   const selected = data?.monitors.find((item) => item.id === selectedId) ?? data?.monitors[0] ?? null;
   const taskonTask = selected?.tasks.find((task) => task.platform === "taskon") ?? null;
   const primaryDelivery = selected?.deliverySummary.primaryTask ?? null;
+  const overviewProgress = targetProgressSegments(
+    primaryDelivery?.actualGrowth ?? null,
+    primaryDelivery?.hardGoal ?? selected?.base_goal ?? 0,
+    primaryDelivery?.operationalGoal ?? selected?.base_goal ?? 0,
+  );
   const summaryForecast = primaryDelivery?.forecast ?? null;
   const risk = selected?.deliverySummary.status ?? "data_missing";
   const daysLeft = selected ? Math.max(0, Math.ceil((Date.parse(selected.end_at) - clock) / 86_400_000)) : 0;
@@ -626,7 +632,7 @@ export default function Home() {
           {targetPendingCount > 0 && <div className="target-warning">目标待设置 · {targetPendingCount} 项社媒任务继续采集，但暂不参与预测和风险</div>}
           {(estimatedGapCount > 0 || missingGapCount > 0) && <div className="baseline-warning">基线缺口 · {estimatedGapCount > 0 ? `${estimatedGapCount} 项已估算` : ""}{estimatedGapCount > 0 && missingGapCount > 0 ? " · " : ""}{missingGapCount > 0 ? `${missingGapCount} 项待补数据` : ""}</div>}
           <div className="dual-progress"><div className="progress-copy"><span>{primaryDelivery?.growthMode === "estimated" ? "估算增长" : "实际增长"}{primaryDelivery ? ` · ${cleanTaskLabel(selected.tasks.find((task) => task.id === primaryDelivery.taskId) ?? taskonTask!)}` : ""}</span><strong>{primaryDelivery ? growthText(primaryDelivery) : "—"}</strong><small>{primaryDelivery?.baseline == null ? "基线缺失" : `${baselineSourceLabel[primaryDelivery.baselineSource] ?? "基线"} ${number.format(primaryDelivery.baseline)} · 当前 ${number.format(primaryDelivery.current ?? 0)}${primaryDelivery.currentAt ? ` · ${relativeTime(primaryDelivery.currentAt, clock)}更新` : ""}`}</small></div>
-            <div className="progress-track-wrap"><div className="target-labels"><span>硬标准 {number.format(primaryDelivery?.hardGoal ?? selected.base_goal)}</span><span>运营目标 {number.format(primaryDelivery?.operationalGoal ?? selected.base_goal)}</span></div><div className="dual-track"><span className="hard-fill" style={{ width: `${progress(primaryDelivery?.actualGrowth ?? null, primaryDelivery?.hardGoal ?? selected.base_goal)}%` }} /><span className="operating-fill" style={{ width: `${progress(primaryDelivery?.actualGrowth ?? null, primaryDelivery?.operationalGoal ?? selected.base_goal)}%` }} /><i className="hard-marker" style={{ left: `${Math.min(100, ((primaryDelivery?.hardGoal ?? selected.base_goal) / Math.max(1, primaryDelivery?.operationalGoal ?? selected.base_goal)) * 100)}%` }} /></div><div className="progress-legend"><span><i className="hard" />硬标准</span><span><i className="operating" />运营目标</span><b>{primaryDelivery?.actualGrowth == null ? "—" : `${number.format(progress(primaryDelivery.actualGrowth, primaryDelivery.hardGoal))}%`}</b></div></div>
+            <div className="progress-track-wrap"><div className="target-labels"><span>硬标准 {number.format(primaryDelivery?.hardGoal ?? selected.base_goal)}</span><span>运营目标 {number.format(primaryDelivery?.operationalGoal ?? selected.base_goal)}</span></div><div className="dual-track"><span className="hard-fill" style={{ width: `${overviewProgress.hardWidth}%` }} /><span className="operating-fill" style={{ left: `${overviewProgress.operatingLeft}%`, width: `${overviewProgress.operatingWidth}%` }} /><i className="hard-marker" style={{ left: `${overviewProgress.hardMarker}%` }} /></div><div className="progress-legend"><span><i className="hard" />硬标准</span><span><i className="operating" />运营目标</span><b>{primaryDelivery?.actualGrowth == null ? "—" : `${number.format(progress(primaryDelivery.actualGrowth, primaryDelivery.hardGoal))}%`}</b></div></div>
           </div>
           <div className="metric-strip"><div><span>活动参与</span><strong>{selected.participationSummary.current == null ? "—" : number.format(selected.participationSummary.current)}</strong><small>{selected.participationSummary.forecast ? `预计 ${number.format(selected.participationSummary.forecast.p50)}` : "Taskon 参考值"}</small></div><div><span>参与转化</span><strong>{primaryDelivery?.deliveryRate == null ? "—" : `${number.format(primaryDelivery.deliveryRate * 100)}%`}</strong><small>{primaryDelivery?.deliveryRate != null && primaryDelivery.deliveryRate < .55 ? "实际增长偏低" : primaryDelivery?.deliveryRate != null && primaryDelivery.deliveryRate > 1.2 ? "存在任务外增长" : "增长 / 参与"}</small></div><div><span>目标缺口</span><strong>{gapText(primaryDelivery)}</strong><small>距硬标准</small></div><div><span>预计结果</span><strong>{summaryForecast ? `${signed(summaryForecast.p10)}～${signed(summaryForecast.p90)}` : "等待数据"}</strong><small>{summaryForecast ? `中位 ${signed(summaryForecast.p50)}` : "—"}</small></div><div><span>日增 / 所需</span><strong>{summaryForecast ? `${summaryForecast.rate_24h == null ? "—" : number.format(summaryForecast.rate_24h * 24)} / ${summaryForecast.required_hard_rate == null ? "—" : number.format(summaryForecast.required_hard_rate * 24)}` : "—"}</strong><small>人 / 天</small></div></div>
         </section>
